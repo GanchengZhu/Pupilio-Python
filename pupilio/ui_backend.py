@@ -35,12 +35,15 @@
 # Email: zhugc2016@gmail.com
 # Last updated: 2026/10/01 by Zhiguo Wang
 
-from typing import Tuple
 
+from collections import OrderedDict
+from pathlib import Path
+from PIL import Image
+from .display import Desktop, FramePacer, UserAbort, require_visible_targets
+from typing import Tuple
 import cv2
 import numpy as np
 import platform
-
 
 class UIBackend:
     """
@@ -61,7 +64,7 @@ class UIBackend:
         """
         self.win = win
 
-    def draw_circle(self, x: int, y: int, radius: int, color: Tuple[int, int, int], line_width: int = 0):
+    def draw_circle(self, x: int, y: int, radius: int, color: Tuple[int, int, int], line_width: int=0):
         """
         Draw a circle.
 
@@ -119,8 +122,7 @@ class UIBackend:
         """
         raise NotImplementedError
 
-    def draw_text(self, text: str, font_name: str, font_size: int, text_color: Tuple[int, int, int],
-                  rect: Tuple[int, int, int, int], align='center'):
+    def draw_text(self, text: str, font_name: str, font_size: int, text_color: Tuple[int, int, int], rect: Tuple[int, int, int, int], align='center'):
         """
         Draw a single line of text positioned within a rectangle.
 
@@ -182,7 +184,6 @@ class UIBackend:
         """
         raise NotImplementedError
 
-
 class PsychoPyUIBackend(UIBackend):
     """
     :class:`UIBackend` implementation for a PsychoPy ``Window``.
@@ -193,50 +194,38 @@ class PsychoPyUIBackend(UIBackend):
     :meth:`pixel_to_psychopy_coordinate`.
     """
 
-    def __init__(self, win):
-        """
-        Args:
-            win (psychopy.visual.Window): Window to draw on.
-        """
+    def __init__(self, win, config=None):
         super().__init__(win)
         from psychopy import visual, event, hardware
-        self.event = event
-        self.hardware = hardware
+        from .default_config import DefaultConfig
+        config = config if config is not None else DefaultConfig()
+        self.visual, self.event, self.hardware = (visual, event, hardware)
+        self.mouse = event.Mouse(win=win)
+        self.win_units = win.units
+        self.circle_stim = visual.ShapeStim(win, vertices='circle', colorSpace='rgb255', units='pix', autoLog=False)
+        self.line_stim = visual.ShapeStim(win, vertices=[(0, 0), (0, 0)], colorSpace='rgb255', units='pix', closeShape=False, autoLog=False)
+        self.rect_stim = visual.ShapeStim(win, vertices='rectangle', colorSpace='rgb255', units='pix', anchor='top-left', autoLog=False)
+        self.image_cache, self.texture_cache, self.texture_src = ({}, {}, {})
+        self.text_slots = OrderedDict()
+        self.desktop = Desktop()
+        self.viewport = self.desktop.viewport(win)
+        self.pacer = FramePacer(getattr(config, 'render_fps', 60))
+        self.target_path = str(Path(config.cali_target_img).resolve())
+        self.target_maximum = config.cali_target_img_maximum_size
+        self._background = None
+        self._calibration_points = None
+        for asset in (config.cali_target_img, config.cali_frowning_face_img, config.cali_smiling_face_img):
+            self._get_image_stim(asset)
 
-        self.mouse = self.event.Mouse()
-        self.win_units = self.win.units
-
-        self.circle_stim = visual.ShapeStim(self.win, vertices='circle', colorSpace='rgb255', units='pix')
-        self.line_stim = visual.ShapeStim(self.win, vertices=[(0, 0), (0, 0)], colorSpace='rgb255', units='pix',
-                                          closeShape=False)
-        self.rect_stim = visual.ShapeStim(self.win, vertices='rectangle', colorSpace='rgb255', units='pix',
-                                          anchor='top-left')
-        self.text_stim = visual.TextStim(self.win, text='', colorSpace='rgb255', units="pix")
-        self.image_stim = visual.ImageStim(self.win, image=None, mask=None, units="pix")
-
-        self.texture_cache = {}
-        self.visual = visual
-
-    def pixel_to_psychopy_coordinate(self, x: int, y: int) -> Tuple:
-        """
-        Convert top-left pixel coordinates to PsychoPy's centre-origin space.
-
-        Args:
-            x (int): X in pixels from the left edge.
-            y (int): Y in pixels from the top edge.
-
-        Returns:
-            tuple[int, int]: Position relative to screen centre, with y pointing up.
-        """
-        screen_width, screen_height = self.win.size
-        return (x - screen_width // 2), -(y - screen_height // 2)
+    def pixel_to_psychopy_coordinate(self, x, y):
+        return self.viewport.psychopy_position(x, y)
 
     def draw_circle(self, x, y, radius, color, line_width=0):
         self.circle_stim.pos = self.pixel_to_psychopy_coordinate(x, y)
         self.circle_stim.size = (2 * radius, 2 * radius)
         self.circle_stim.lineColor = color if line_width > 0 else None
         self.circle_stim.fillColor = color if line_width == 0 else None
-        self.circle_stim.lineWidth = line_width
+        self.circle_stim.lineWidth = max(1, line_width)
         self.circle_stim.draw()
 
     def draw_line(self, sx, sy, ex, ey, color, line_width):
@@ -246,112 +235,115 @@ class PsychoPyUIBackend(UIBackend):
         self.line_stim.lineColor = color
         self.line_stim.lineWidth = line_width
         self.line_stim.draw()
+    MAX_IMAGE_SIDE = 512
+    MAX_TEXT_CACHE = 256
 
-    def draw_image(self, img_path: str, rect: Tuple[int, int, int, int]):
-        x, y, w, h = rect
-        p_x, p_y = x + w // 2, y + h // 2
-        self.image_stim.pos = self.pixel_to_psychopy_coordinate(p_x, p_y)
-        self.image_stim.size = (w, h)
-        self.image_stim.image = img_path
-        self.image_stim.draw()
+    def _get_image_stim(self, path):
+        path = str(Path(path).resolve())
+        if path not in self.image_cache:
+            with Image.open(path) as source:
+                image = source.convert('RGBA')
+            limit = max(128, self.target_maximum * 2) if path == self.target_path else 512
+            image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+            self.image_cache[path] = self.visual.ImageStim(self.win, image=image, mask=None, units='pix', interpolate=True)
+        return self.image_cache[path]
 
-    def draw_texture(self, img: np.ndarray, rect: Tuple[int, int, int, int]):
-        if rect not in self.texture_cache:
-            x, y, w, h = rect
-            p_x, p_y = x + w // 2, y + h // 2
-            stim = self.visual.GratingStim(
-                win=self.win, tex=None, mask=None,
-                pos=self.pixel_to_psychopy_coordinate(p_x, p_y),
-                size=(w, h), colorSpace='rgb', units='pix'
-            )
-            self.texture_cache[rect] = stim
-        else:
-            stim = self.texture_cache[rect]
-        img = cv2.rotate(img, cv2.ROTATE_180)
-        img = cv2.flip(img, 1)
-        # PsychoPy colorSpace='rgb' 需要将 0-255 转为 -1.0 到 1.0
-        norm_img = (img / 127.5) - 1.0
-        stim.tex = norm_img
+    def draw_image(self, img_path, rect):
+        x, y, width, height = rect
+        stim = self._get_image_stim(img_path)
+        position = self.pixel_to_psychopy_coordinate(x + width / 2, y + height / 2)
+        if tuple(stim.size) != (width, height):
+            stim.size = (width, height)
+        stim.pos = position
         stim.draw()
 
-    def draw_rect(self, rect, color, line_width):
+    def draw_texture(self, img, rect):
+        if not isinstance(img, np.ndarray) or img.dtype != np.uint8 or img.ndim != 3 or (img.shape[2] != 3):
+            raise ValueError('Preview must be a uint8 BGR image')
+        key = tuple(rect)
+        stim = self.texture_cache.get(key)
+        if stim is None:
+            stim = self.visual.ImageStim(self.win, image=None, units='pix', size=rect[2:], mask=None, interpolate=True)
+            self.texture_cache[key] = stim
+        stim.pos = self.pixel_to_psychopy_coordinate(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2)
+        if self.texture_src.get(key) is not img:
+            stim.image = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+            self.texture_src[key] = img
+        stim.draw()
+
+    def draw_rect(self, rect, color, line_width=0):
         self.rect_stim.pos = self.pixel_to_psychopy_coordinate(rect[0], rect[1])
-        self.rect_stim.size = (rect[2], rect[3])
+        self.rect_stim.size = rect[2:]
         self.rect_stim.lineColor = color if line_width > 0 else None
         self.rect_stim.fillColor = color if line_width == 0 else None
-        self.rect_stim.lineWidth = line_width
+        self.rect_stim.lineWidth = max(1, line_width)
         self.rect_stim.draw()
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
-        self.text_stim.text = text
-        self.text_stim.font = font_name
-        self.text_stim.height = font_size
-        self.text_stim.color = text_color
-        self.text_stim._wrapWidthPix = 960
-        
-        if align == 'left' or align == 'left-top':
-            p_x = rect[0]
-            p_y = rect[1] + rect[3] // 2
-            if align == 'left-top':
-                p_y = rect[1]
-                if hasattr(self.text_stim, 'anchorVert'):
-                     self.text_stim.anchorVert = 'top'
-        elif align == 'right':
-            p_x = rect[0] + rect[2]
-            p_y = rect[1] + rect[3] // 2
+        key = (font_name, font_size, tuple(text_color), tuple(rect), align)
+        stim = self.text_slots.get(key)
+        if stim is None:
+            left = align in ('left', 'left-top')
+            stim = self.visual.TextStim(self.win, text=text, font=font_name, height=font_size, color=text_color, colorSpace='rgb255', units='pix', wrapWidth=min(960, max(1, rect[2])), anchorHoriz='left' if left else align, anchorVert='top' if align == 'left-top' else 'center', alignText='left' if left else align)
+            self.text_slots[key] = stim
+            if len(self.text_slots) > self.MAX_TEXT_CACHE:
+                self.text_slots.popitem(last=False)
         else:
-            p_x = rect[0] + rect[2] // 2
-            p_y = rect[1] + rect[3] // 2
-            
-        self.text_stim.pos = self.pixel_to_psychopy_coordinate(p_x, p_y)
-        
-        if hasattr(self.text_stim, 'anchorHoriz'):
-            self.text_stim.anchorHoriz = 'left' if align in ['left', 'left-top'] else align
-        if hasattr(self.text_stim, 'alignText'):
-            self.text_stim.alignText = 'left' if align in ['left', 'left-top'] else 'center'
-        if hasattr(self.text_stim, 'alignHoriz'):    
-            self.text_stim.alignHoriz = 'left' if align in ['left', 'left-top'] else align
-            
-        try:
-            self.text_stim.draw()
-        except Exception:
-            # Fallback to default font if the specified font fails
-            self.text_stim.font = "Arial"
-            try:
-                self.text_stim.draw()
-            except Exception:
-                pass # Last resort, ignore if still fails
+            self.text_slots.move_to_end(key)
+            if stim.text != text:
+                stim.text = text
+        x = rect[0] if align in ('left', 'left-top') else rect[0] + rect[2] if align == 'right' else rect[0] + rect[2] / 2
+        y = rect[1] if align == 'left-top' else rect[1] + rect[3] / 2
+        stim.pos = self.pixel_to_psychopy_coordinate(x, y)
+        stim.draw()
 
     def get_screen_size(self):
-        return self.win.size
+        return self.desktop.screen_size
 
     def before_draw(self, bg_color):
-        # 转换背景色 0-255 到 -1 到 1
-        r = (bg_color[0] / 127.5) - 1.0
-        g = (bg_color[1] / 127.5) - 1.0
-        b = (bg_color[2] / 127.5) - 1.0
-        self.win.color = (r, g, b)
+        self.viewport = self.desktop.viewport(self.win)
+        if self._calibration_points is not None:
+            require_visible_targets(self._calibration_points, self.viewport,
+                                    self.target_maximum / 2 + 1)
+        new_color = tuple(float(v) / 127.5 - 1 for v in bg_color)
+        if new_color != self._background:
+            self.win.color = new_color
+            self._background = tuple(bg_color)
+        # Always clear, even if the colour is unchanged, so no pixels from the
+        # previous screen (e.g. the instruction text) survive into this frame.
+        self.win.clearBuffer()
+
+    # def before_draw(self, bg_color):
+    #     self.viewport = self.desktop.viewport(self.win)
+    #     if self._calibration_points is not None:
+    #         require_visible_targets(self._calibration_points, self.viewport, self.target_maximum / 2 + 1)
+    #     if tuple(bg_color) != self._background:
+    #         self.win.color = tuple((float(v) / 127.5 - 1 for v in bg_color))
+    #         self._background = tuple(bg_color)
+    #         self.win.clearBuffer()
 
     def after_draw(self):
+        self.pacer.wait()
         self.win.flip()
 
     def check_action(self):
+        if self.event.getKeys(keyList=['f10']) or getattr(self.win.backend.winHandle, 'has_exit', False):
+            raise UserAbort('F10/window close requested')
         keys = self.event.getKeys(keyList=['return', 'space', 'r', 'q', 'escape', 'p'])
-        if 'q' in keys or 'escape' in keys: return 'quit'
-        if 'return' in keys or 'space' in keys: return 'continue'
-        if 'r' in keys: return 'recali'
-        if 'p' in keys: return 'toggle_preview'
-
+        if 'q' in keys or 'escape' in keys:
+            return 'quit'
+        if 'return' in keys or 'space' in keys:
+            return 'continue'
+        if 'r' in keys:
+            return 'recali'
+        if 'p' in keys:
+            return 'toggle_preview'
         mouse_pressed = self.mouse.getPressed()
-        
-        # Edge detection for mouse clicks (getPressed returns continuous state)
         if not hasattr(self, '_last_mouse_pressed'):
             self._last_mouse_pressed = [0, 0, 0]
-            
-        clicked_left = mouse_pressed[0] and not self._last_mouse_pressed[0]
-        clicked_right = mouse_pressed[2] and not self._last_mouse_pressed[2]
+        clicked_left = mouse_pressed[0] and (not self._last_mouse_pressed[0])
+        clicked_right = mouse_pressed[2] and (not self._last_mouse_pressed[2])
         self._last_mouse_pressed = list(mouse_pressed)
-
         if clicked_left:
             self.event.clearEvents()
             return 'continue'
@@ -361,43 +353,33 @@ class PsychoPyUIBackend(UIBackend):
         return None
 
     def clear_events(self):
-        # 1. Clear the default (pygame/PTB) keyboard backend
         self.event.clearEvents()
         self.mouse.clickReset()
-        self._last_mouse_pressed = [0, 0, 0]  # <-- new
-
-        # 2. Also clear ioHub, because PsychoPy Builder-generated experiments
-        #    route keyboard input through an ioHub Keyboard device, and its
-        #    queue is independent of `psychopy.event`.
+        self._last_mouse_pressed = [0, 0, 0]
         try:
-            dm = self.hardware.DeviceManager()  # singleton, same instance the script uses
-            io_server = getattr(dm, "ioServer", None)
+            dm = self.hardware.DeviceManager()
+            io_server = getattr(dm, 'ioServer', None)
             if io_server is not None:
                 try:
                     io_server.clearEvents()
                 except Exception:
                     pass
-            default_kb = dm.getDevice("defaultKeyboard")
+            default_kb = dm.getDevice('defaultKeyboard')
             if default_kb is not None:
                 try:
-                    default_kb.clearEvents(eventType="keyboard")
+                    default_kb.clearEvents(eventType='keyboard')
                 except TypeError:
-                    # Some ioHub keyboard wrappers don't accept eventType
                     default_kb.clearEvents()
                 except Exception:
                     pass
         except Exception:
-            # ioHub may not be running (e.g. Pygame backend, or plain PsychoPy without ioHub)
             pass
-
-
 
     def set_mouse_visible(self, visible):
         try:
             self.mouse.setVisible(visible)
         except Exception:
             pass
-
 
 class PyGameUIBackend(UIBackend):
     """
@@ -413,12 +395,9 @@ class PyGameUIBackend(UIBackend):
             win (pygame.Surface): Display surface to draw on.
         """
         super().__init__(win)
-
         import pygame
         self.pygame = pygame
         self._image_cache = {}
-
-        # [修复] 强制声明 DPI，解决 Windows 自带 125% 等缩放导致校准框失真/偏移的问题
         if platform.system().lower() == 'windows':
             import ctypes
             try:
@@ -428,7 +407,6 @@ class PyGameUIBackend(UIBackend):
                     ctypes.windll.user32.SetProcessDPIAware()
                 except Exception:
                     pass
-
         self.pygame.font.init()
 
     def draw_circle(self, x, y, radius, color, line_width=0):
@@ -440,13 +418,11 @@ class PyGameUIBackend(UIBackend):
     def draw_image(self, img_path: str, rect: Tuple[int, int, int, int]):
         if img_path not in self._image_cache:
             self._image_cache[img_path] = self.pygame.image.load(img_path).convert_alpha()
-
         image = self._image_cache[img_path]
         scaled_image = self.pygame.transform.smoothscale(image, (int(rect[2]), int(rect[3])))
         self.win.blit(scaled_image, (int(rect[0]), int(rect[1])))
 
     def draw_texture(self, img: np.ndarray, rect: Tuple[int, int, int, int]):
-        # cv2 produces BGR; pygame.surfarray.make_surface wants RGB.
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         transposed_img = np.transpose(rgb, (1, 0, 2))
         surface = self.pygame.surfarray.make_surface(transposed_img)
@@ -454,11 +430,7 @@ class PyGameUIBackend(UIBackend):
         self.win.blit(scaled_surface, (int(rect[0]), int(rect[1])))
 
     def draw_rect(self, rect, color, line_width):
-        self.pygame.draw.rect(
-            self.win, color,
-            (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])),
-            int(line_width),
-        )
+        self.pygame.draw.rect(self.win, color, (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])), int(line_width))
 
     def _get_font(self, font_name, font_size):
         try:
@@ -467,49 +439,35 @@ class PyGameUIBackend(UIBackend):
                 return font
         except Exception:
             pass
-        
-        # Fallback to direct Windows font paths if on Windows
         import platform, os
         if platform.system().lower() == 'windows':
             windir = os.environ.get('WINDIR', 'C:\\Windows')
-            font_paths = [
-                os.path.join(windir, 'Fonts', 'msyh.ttc'),
-                os.path.join(windir, 'Fonts', 'msyh.ttf'),
-                os.path.join(windir, 'Fonts', 'simhei.ttf'),
-                os.path.join(windir, 'Fonts', 'simsun.ttc'),
-                os.path.join(windir, 'Fonts', 'msgothic.ttc'),
-                os.path.join(windir, 'Fonts', 'malgun.ttf')
-            ]
+            font_paths = [os.path.join(windir, 'Fonts', 'msyh.ttc'), os.path.join(windir, 'Fonts', 'msyh.ttf'), os.path.join(windir, 'Fonts', 'simhei.ttf'), os.path.join(windir, 'Fonts', 'simsun.ttc'), os.path.join(windir, 'Fonts', 'msgothic.ttc'), os.path.join(windir, 'Fonts', 'malgun.ttf')]
             for fp in font_paths:
                 if os.path.exists(fp):
                     try:
                         return self.pygame.font.Font(fp, font_size)
                     except Exception:
                         pass
-                        
         return self.pygame.font.Font(None, font_size)
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
         font = self._get_font(font_name, font_size)
-            
         try:
             text_surface = font.render(text, True, text_color)
         except Exception:
             try:
-                # If rendering fails (e.g. for some missing characters), try default font
                 font = self.pygame.font.Font(None, font_size)
                 text_surface = font.render(text, True, text_color)
             except Exception:
-                return # Give up if even default font rendering fails
+                return
         text_rect = text_surface.get_rect()
-
         if align == 'center':
             text_rect.center = (rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
         elif align == 'left':
             text_rect.topleft = (rect[0], rect[1])
         elif align == 'right':
             text_rect.topright = (rect[0] + rect[2], rect[1])
-
         self.win.blit(text_surface, text_rect)
 
     def get_screen_size(self):
@@ -526,13 +484,19 @@ class PyGameUIBackend(UIBackend):
             if event.type == self.pygame.QUIT:
                 return 'quit'
             if event.type == self.pygame.KEYDOWN:
-                if event.key in [self.pygame.K_q, self.pygame.K_ESCAPE]: return 'quit'
-                if event.key in [self.pygame.K_RETURN, self.pygame.K_SPACE]: return 'continue'
-                if event.key == self.pygame.K_r: return 'recali'
-                if event.key == self.pygame.K_p: return 'toggle_preview'
+                if event.key in [self.pygame.K_q, self.pygame.K_ESCAPE]:
+                    return 'quit'
+                if event.key in [self.pygame.K_RETURN, self.pygame.K_SPACE]:
+                    return 'continue'
+                if event.key == self.pygame.K_r:
+                    return 'recali'
+                if event.key == self.pygame.K_p:
+                    return 'toggle_preview'
             if event.type == self.pygame.MOUSEBUTTONUP:
-                if event.button == 1: return 'continue'  # 左键
-                if event.button == 3: return 'recali'  # 右键
+                if event.button == 1:
+                    return 'continue'
+                if event.button == 3:
+                    return 'recali'
         return None
 
     def clear_events(self):

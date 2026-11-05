@@ -51,7 +51,7 @@ CURSOR_GREEN = (-1, 1, -1)   # pygame equivalent: (0, 255, 0)
 
 # ---- Initialize PsychoPy and create a full-screen window ----
 scn_width, scn_height = (1920, 1080)
-win = visual.Window((scn_width, scn_height), fullscr=True, units='pix', color='black')
+win = visual.Window((scn_width, scn_height), fullscr=True, units='pix', color='gray')
 
 # ---- Configure the eye tracker ----
 config = DefaultConfig()

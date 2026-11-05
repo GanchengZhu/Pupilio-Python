@@ -35,6 +35,9 @@
 # Email: zhugc2016@gmail.com
 # Last updated: 2026/10/01 by Zhiguo Wang
 
+
+import cv2
+from .display import Viewport, calibration_pixels, require_visible_targets
 import os
 import time
 import math
@@ -45,12 +48,9 @@ from pathlib import Path
 import json
 import pygame
 import numpy as np
-
 from .misc import ET_ReturnCode, Calculator, CameraMode
 from .callback import CalibrationListener
-
 logger = logging.getLogger(__name__)
-
 SCREEN_CENTER_X = 960.0
 SCREEN_CENTER_Y = 540.0
 SCALE_X = 7.0
@@ -58,13 +58,13 @@ SCALE_Y = 10.0
 BEST_RANGE_R = 80.0
 BOUNDARY_R = 320.0
 K_Z_RADIUS = 1.0
+PREVIEW_FPS = 20
 MIN_FACE_R = 10.0
 Z_OPTIMAL_BASE = -500.0
 Z_SAFE_MIN = -600.0
 Z_SAFE_MAX = -400.0
 LINE_THICK_BOUND = 6
 LINE_THICK_BEST = 3
-
 COLOR_GREEN = (0, 255, 0)
 COLOR_RED = (255, 0, 0)
 COLOR_YELLOW = (255, 255, 0)
@@ -72,6 +72,10 @@ COLOR_BLACK = (0, 0, 0)
 COLOR_CRIMSON = (220, 20, 60)
 COLOR_CORAL = (240, 128, 128)
 
+# Grace period (seconds) during which non-quit actions are ignored after a
+# phase transition. Prevents a single Enter press (plus OS autorepeat) from
+# skipping straight past a screen the participant was meant to read.
+INPUT_GRACE_SECONDS = 0.4
 
 class CalibrationUI:
     """
@@ -103,52 +107,45 @@ class CalibrationUI:
         self._pupil_io = pupil_io
         self.ui = ui_backend
         self.config = self._pupil_io.config
-
-        # --- 声音系统完全依赖 pygame，确保跨端行为一致 ---
         try:
             pygame.mixer.init()
             self._sound_beep = pygame.mixer.Sound(self.config.cali_target_beep)
             self._sound_ins = pygame.mixer.Sound(self.config.calibration_instruction_sound_path)
-            self._sound_pos = pygame.mixer.Sound(os.path.join(self.config._current_dir, "asset", "adjust_position.wav"))
+            self._sound_pos = pygame.mixer.Sound(os.path.join(self.config._current_dir, 'asset', 'adjust_position.wav'))
         except pygame.error:
-            logger.warning("Failed to initialize pygame.mixer (e.g. no audio device). Audio cues disabled.")
+            logger.warning('Failed to initialize pygame.mixer (e.g. no audio device). Audio cues disabled.')
             self._sound_beep = None
             self._sound_ins = None
             self._sound_pos = None
         self._just_pos_sound_once = False
-
-        # Minimum time to hold a good head position during hands-free
-        # adjustment. Matches the position cue so the audio never overlaps
-        # the next phase and there is no dead time after it ends.
         if self._sound_pos is not None:
             self._hands_free_adjust_head_wait_time = self._sound_pos.get_length()
         else:
-            self._hands_free_adjust_head_wait_time = 11  # fallback when audio unavailable
-
+            self._hands_free_adjust_head_wait_time = 11
         self._screen_width, self._screen_height = self.ui.get_screen_size()
-
-        # NEW: read calibration mode from config (default 1 = full calibration)
         self._cali_mode = getattr(self.config, 'cali_mode', 2)
-
         import platform
-        self._font_name = "microsoftyaheiui" if platform.system().lower() == 'windows' else "Arial"
-
-        self._calculator = Calculator(
-            screen_width=self._screen_width,
-            screen_height=self._screen_height,
-            physical_screen_width=34.13,
-            physical_screen_height=19.32
-        )
-
+        self._font_name = 'microsoftyaheiui' if platform.system().lower() == 'windows' else 'Arial'
+        self._calculator = Calculator(screen_width=self._screen_width, screen_height=self._screen_height, physical_screen_width=34.13, physical_screen_height=19.32)
         self._validation_points = [[0.5, 0.08], [0.08, 0.5], [0.92, 0.5], [0.5, 0.92]]
         random.shuffle(self._validation_points)
         self._validation_points.append([0.5, 0.5])
-        # 转换为像素坐标系(左上角基准)
         for p in self._validation_points:
             p[0] = int(p[0] * self._screen_width)
             p[1] = int(p[1] * self._screen_height)
-
         self.initialize_variables()
+        self.preview_fps = float(getattr(self.config, 'preview_fps', PREVIEW_FPS))
+        if not 1 <= self.preview_fps <= 30:
+            raise ValueError('Preview rate must be between 1 and 30 Hz')
+        self._next_preview_at = 0
+        self._preview_warning = False
+        if hasattr(self.ui, 'viewport'):
+            points = calibration_pixels(pupil_io.calibration_points, self.ui.get_screen_size())
+            radius = self.config.cali_target_img_maximum_size / 2 + 1
+            require_visible_targets(points, self.ui.viewport, radius)
+            self.ui._calibration_points = points
+            previous = self._validation_points
+            pupil_io._calibration_display_info = dict(native_targets=points, validation_original=previous, validation_actual=self._validation_points, viewport=self.ui.viewport.__dict__)
 
     def initialize_variables(self):
         """
@@ -167,36 +164,30 @@ class CalibrationUI:
         self._need_validation = False
         self._drawing_validation_result = False
         self._calibration_drawing_list = [0, 1, 2, 3, 4]
-
         self._calibration_point_index = 0
         self._calibration_timer = 0
         self._validation_timer = 0
-
         self._validation_left_sample_store = [[] for _ in range(5)]
         self._validation_right_sample_store = [[] for _ in range(5)]
         self._validation_left_eye_distance_store = [[] for _ in range(5)]
         self._validation_right_eye_distance_store = [[] for _ in range(5)]
-
         self._n_validation = 0
         self._error_threshold = 2
-
-        # Preserve the value set in __init__ from the audio length; this
-        # reset runs on every draw() entry and must not clobber it.
-        self._hands_free_adjust_head_wait_time = getattr(
-            self, '_hands_free_adjust_head_wait_time', 11
-        )
+        self._hands_free_adjust_head_wait_time = getattr(self, '_hands_free_adjust_head_wait_time', 11)
         self._hands_free_start_timestamp = 0
         self._validation_finished_timer = 0
         self._preparing_hands_free_start = 0
+        # Grace window: any non-quit action is discarded while time.time() is
+        # still below this value. Refreshed on every phase transition so a
+        # single Enter press cannot skip through two screens back-to-back.
         self._input_grace_until = 0.0
         self._clear_frames_remaining = 0
-
         self._fallback_to_no_cali_mode = False
         self._skip_pos_adjust = False
-
         self._just_pos_sound_once = False
         self._hands_free_preparing_wait_time = 3
-
+        self._preview_imgs = None
+        self._preview_timestamp = 0.0
 
     def play_sound(self, snd):
         """
@@ -208,11 +199,12 @@ class CalibrationUI:
         Args:
             snd (pygame.mixer.Sound): The cue to play.
         """
-        if snd is None: return
+        if snd is None:
+            return
         try:
             snd.play()
         except Exception:
-            logger.debug("Failed to play calibration sound.", exc_info=True)
+            logger.debug('Failed to play calibration sound.', exc_info=True)
 
     def stop_sound(self, snd):
         """
@@ -221,11 +213,12 @@ class CalibrationUI:
         Args:
             snd (pygame.mixer.Sound): The cue to stop.
         """
-        if snd is None: return
+        if snd is None:
+            return
         try:
             snd.stop()
         except Exception:
-            logger.debug("Failed to stop calibration sound.", exc_info=True)
+            logger.debug('Failed to stop calibration sound.', exc_info=True)
 
     def _draw_text_center(self, text, x_offset=0, y_offset=0):
         """
@@ -236,7 +229,7 @@ class CalibrationUI:
             x_offset (int): Horizontal shift from screen centre, in pixels.
             y_offset (int): Vertical shift from screen centre, in pixels.
         """
-        lines = text.split("\n")
+        lines = text.split('\n')
         shift = 0
         cx = self._screen_width // 2 + x_offset
         cy = self._screen_height // 2 + y_offset
@@ -258,147 +251,81 @@ class CalibrationUI:
             if self._hands_free:
                 self.play_sound(self._sound_pos)
             self._just_pos_sound_once = True
-
         _status, _face_position = self._pupil_io.face_position()
         face_mm_z = _face_position[2] if _face_position is not None else np.nan
-
-        has_face = (
-            _face_position is not None
-            and not np.isnan(face_mm_z)
-            and not np.isnan(_face_position[0])
-            and not np.isnan(_face_position[1])
-        )
-
+        has_face = _face_position is not None and (not np.isnan(face_mm_z)) and (not np.isnan(_face_position[0])) and (not np.isnan(_face_position[1]))
         if not has_face:
-            # 绘制边界框（红色提示未就位）
-            self.ui.draw_rect((int(SCREEN_CENTER_X - BOUNDARY_R), int(SCREEN_CENTER_Y - BOUNDARY_R),
-                               int(BOUNDARY_R * 2), int(BOUNDARY_R * 2)), COLOR_RED, LINE_THICK_BOUND)
-
-            # 绘制最优圈
+            self.ui.draw_rect((int(SCREEN_CENTER_X - BOUNDARY_R), int(SCREEN_CENTER_Y - BOUNDARY_R), int(BOUNDARY_R * 2), int(BOUNDARY_R * 2)), COLOR_RED, LINE_THICK_BOUND)
             self.ui.draw_circle(SCREEN_CENTER_X, SCREEN_CENTER_Y, BEST_RANGE_R, COLOR_YELLOW, LINE_THICK_BEST)
-
-            # 提示将头移动到方框中央
             instruction_text = self.config.instruction_head_center
             self._draw_text_center(instruction_text, x_offset=0, y_offset=int(BEST_RANGE_R + 20))
-
             if self._hands_free:
                 self._hands_free_start_timestamp = 0
             return
-
-        face_x_offset = 32.0 if self._pupil_io.config.active_eye in [-1, 'left'] else (
-            -32.0 if self._pupil_io.config.active_eye in [1, 'right'] else 0.0)
-
-        # this works for the 400 hz ROI
+        face_x_offset = 32.0 if self._pupil_io.config.active_eye in [-1, 'left'] else -32.0 if self._pupil_io.config.active_eye in [1, 'right'] else 0.0
         face_px_x = SCREEN_CENTER_X + (_face_position[0] - 172.08 + face_x_offset) * SCALE_X
         y_offset = 110.0 if self._pupil_io.config.sampling_rate == 200 else 130.0
         if self._pupil_io.camera_mode == CameraMode.CAMERA_MODE_SYNC_200:
             y_offset = 80
-
-        # y_offset = 80.0 if self._pupil_io.config.sampling_rate == 200 else 60.0
         face_px_y = SCREEN_CENTER_Y + (_face_position[1] - y_offset) * SCALE_Y
-
-        instruction_text = ""
+        instruction_text = ''
         if face_mm_z > Z_SAFE_MAX or face_mm_z < Z_SAFE_MIN:
             face_rgb = COLOR_RED
             instruction_text = self.config.instruction_face_far if face_mm_z > Z_SAFE_MAX else self.config.instruction_face_near
         else:
             ratio = min(abs(face_mm_z - Z_OPTIMAL_BASE) / 100.0, 1.0)
-            # RGB 过渡：绿 到 红
-            face_rgb = (int(COLOR_RED[0] * ratio + COLOR_GREEN[0] * (1 - ratio)),
-                        int(COLOR_RED[1] * ratio + COLOR_GREEN[1] * (1 - ratio)), 0)
-
+            face_rgb = (int(COLOR_RED[0] * ratio + COLOR_GREEN[0] * (1 - ratio)), int(COLOR_RED[1] * ratio + COLOR_GREEN[1] * (1 - ratio)), 0)
         face_radius = max(BEST_RANGE_R + (face_mm_z - Z_OPTIMAL_BASE) * K_Z_RADIUS, MIN_FACE_R)
-
         dx = face_px_x - SCREEN_CENTER_X
         dy = face_px_y - SCREEN_CENTER_Y
-        is_inside_bound = (np.sqrt(dx ** 2 + dy ** 2) + face_radius) <= BOUNDARY_R
-
-        if not is_inside_bound and not instruction_text:
+        is_inside_bound = np.sqrt(dx ** 2 + dy ** 2) + face_radius <= BOUNDARY_R
+        if not is_inside_bound and (not instruction_text):
             instruction_text = self.config.instruction_head_center
-
         bound_color = COLOR_GREEN if is_inside_bound else COLOR_RED
-
-        # 绘制边界框
-        self.ui.draw_rect((int(SCREEN_CENTER_X - BOUNDARY_R), int(SCREEN_CENTER_Y - BOUNDARY_R),
-                           int(BOUNDARY_R * 2), int(BOUNDARY_R * 2)), bound_color, LINE_THICK_BOUND)
-
-        # 绘制人脸图片 (自动缩放)
-        face_img = self.config.cali_frowning_face_img if face_mm_z > Z_SAFE_MAX or face_mm_z < Z_SAFE_MIN or not is_inside_bound else self.config.cali_smiling_face_img
+        self.ui.draw_rect((int(SCREEN_CENTER_X - BOUNDARY_R), int(SCREEN_CENTER_Y - BOUNDARY_R), int(BOUNDARY_R * 2), int(BOUNDARY_R * 2)), bound_color, LINE_THICK_BOUND)
+        face_img = self.config.cali_frowning_face_img if face_mm_z > Z_SAFE_MAX or face_mm_z < Z_SAFE_MIN or (not is_inside_bound) else self.config.cali_smiling_face_img
         r_size = int(face_radius * 3)
         self.ui.draw_image(face_img, (int(face_px_x - r_size // 2), int(face_px_y - r_size // 2), r_size, r_size))
-
-        # 绘制最优圈
         self.ui.draw_circle(SCREEN_CENTER_X, SCREEN_CENTER_Y, BEST_RANGE_R, COLOR_YELLOW, LINE_THICK_BEST)
-
         if instruction_text:
-            self._draw_text_center(instruction_text, x_offset=int(face_px_x - SCREEN_CENTER_X),
-                                   y_offset=int(face_px_y + face_radius + 20 - SCREEN_CENTER_Y))
-
-        # if self._hands_free:
-        #     safe_z_range = (Z_SAFE_MIN <= face_mm_z <= Z_SAFE_MAX)
-        #     if safe_z_range and is_inside_bound and self._hands_free_adjust_head_wait_time <= 0:
-        #         self._phase_adjust_position = False
-        #         self._calibration_preparing = True
-        #     elif safe_z_range and is_inside_bound:
-        #         if self._hands_free_start_timestamp == 0:
-        #             self._hands_free_start_timestamp = time.time()
-        #         else:
-        #             now = time.time()
-        #             self._hands_free_adjust_head_wait_time -= (now - self._hands_free_start_timestamp)
-        #             self._hands_free_start_timestamp = now
-        #     else:
-        #         self._hands_free_start_timestamp = 0
-
+            self._draw_text_center(instruction_text, x_offset=int(face_px_x - SCREEN_CENTER_X), y_offset=int(face_px_y + face_radius + 20 - SCREEN_CENTER_Y))
         if self._hands_free:
-            safe_z_range = (Z_SAFE_MIN <= face_mm_z <= Z_SAFE_MAX)
-            # The position cue must finish before we leave the adjust phase, so
-            # a longer clip isn't cut off when the countdown elapses first.
-            audio_done = (self._sound_pos is None
-                          or self._sound_pos.get_num_channels() == 0)
-            if (safe_z_range and is_inside_bound
-                    and self._hands_free_adjust_head_wait_time <= 0
-                    and audio_done):
+            safe_z_range = Z_SAFE_MIN <= face_mm_z <= Z_SAFE_MAX
+            audio_done = self._sound_pos is None or self._sound_pos.get_num_channels() == 0
+            if safe_z_range and is_inside_bound and (self._hands_free_adjust_head_wait_time <= 0) and audio_done:
                 self._phase_adjust_position = False
                 if self._cali_mode > 0:
                     self._calibration_preparing = True
                 else:
-                    # Skip instruction screen: jump straight into calibration
                     self._phase_calibration = True
                     if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
-                        self.config.calibration_listener.on_calibration_target_onset(
-                            self._calibration_point_index
-                        )
+                        self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
             elif safe_z_range and is_inside_bound:
                 if self._hands_free_start_timestamp == 0:
                     self._hands_free_start_timestamp = time.time()
                 else:
                     now = time.time()
-                    self._hands_free_adjust_head_wait_time -= (now - self._hands_free_start_timestamp)
+                    self._hands_free_adjust_head_wait_time -= now - self._hands_free_start_timestamp
                     self._hands_free_start_timestamp = now
             else:
                 self._hands_free_start_timestamp = 0
 
     def _draw_previewer(self):
-        preview = self._pupil_io.get_preview_images()
-        if preview is None:
-            # Native preview unavailable this frame; skip drawing and retry next frame.
+        now = time.perf_counter()
+        if now >= self._next_preview_at:
+            self._next_preview_at = now + 1 / self.preview_fps
+            preview = self._pupil_io.get_preview_images()
+            if preview is not None:
+                if len(preview) != 2 or any((not isinstance(a, np.ndarray) or a.dtype != np.uint8 or a.ndim != 3 or (a.shape[2] != 3) or (min(a.shape[:2]) == 0) for a in preview)):
+                    raise ValueError('SDK returned malformed binocular preview')
+                self._preview_imgs = tuple((cv2.resize(a, (512, 512)).copy() for a in preview))
+            elif not self._preview_warning:
+                self._preview_warning = True
+        if self._preview_imgs is None:
             return
-        _left_img, _right_img = preview
-
-        import cv2
-        _left_img = cv2.resize(_left_img, (512, 512))
-        _right_img = cv2.resize(_right_img, (512, 512))
-
-        # _left_img = cv2.rotate(cv2.resize(_left_img, (512, 512)), cv2.ROTATE_180)
-        # _right_img = cv2.rotate(cv2.resize(_right_img, (512, 512)), cv2.ROTATE_180)
-        # _left_img = cv2.flip(_left_img, 0)
-        # _right_img = cv2.flip(_right_img, 0)
-
-        cy = self._screen_height // 2
-        # 左眼
-        self.ui.draw_texture(_left_img, (79, cy - 256, 512, 512))
-        # 右眼
-        self.ui.draw_texture(_right_img, (self._screen_width - 512 - 79, cy - 256, 512, 512))
+        cy = self._screen_height / 2
+        self.ui.draw_texture(self._preview_imgs[0], (79, cy - 256, 512, 512))
+        self.ui.draw_texture(self._preview_imgs[1], (self._screen_width - 591, cy - 256, 512, 512))
 
     def _clear_pending_input(self):
         """
@@ -431,6 +358,11 @@ class CalibrationUI:
             self._validation_preparing = not self._hands_free
             self._phase_validation = self._hands_free
             self._clear_pending_input()
+            if not self._hands_free:
+                # Give the validation instruction screen a grace window so a
+                # stale Enter (from the last calibration press or OS autorepeat)
+                # cannot dismiss it before the participant has read it.
+                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
         else:
             self._exit = True
 
@@ -441,12 +373,7 @@ class CalibrationUI:
         Shown when the tracker rejects the calibration, typically because the estimated kappa
         angle failed verification. The routine waits here until the participant chooses.
         """
-        self._draw_text_center(
-            f"{self.config.instruction_calibration_failed}\n"
-            f"{self.config.instruction_recalibration}\n"
-            f"{self.config.instruction_calibration_over}"
-        )
-
+        self._draw_text_center(f'{self.config.instruction_calibration_failed}\n{self.config.instruction_recalibration}\n{self.config.instruction_calibration_over}')
 
     def _draw_calibration_point(self):
         """
@@ -461,10 +388,8 @@ class CalibrationUI:
             self.stop_sound(self._sound_beep)
             self.play_sound(self._sound_beep)
             self._calibration_timer = time.time()
-
         time_elapsed = time.time() - self._calibration_timer
         _status = self._pupil_io.calibration(self._calibration_point_index)
-
         if _status == ET_ReturnCode.ET_CALI_NEXT_POINT.value:
             if self._calibration_point_index + 1 == len(self._pupil_io.calibration_points):
                 self._finish_calibration()
@@ -477,33 +402,28 @@ class CalibrationUI:
             self.stop_sound(self._sound_beep)
             self._finish_calibration()
         elif _status == ET_ReturnCode.ET_FAILED.value:
-            logger.info(
-                "Calibration reported ET_FAILED; restarting from instructions "
-                "if kappa verification is enabled."
-            )
+            logger.info('Calibration reported ET_FAILED; restarting from instructions if kappa verification is enabled.')
             self.stop_sound(self._sound_beep)
             self._phase_calibration = False
             if self._should_prompt_on_calibration_failure():
                 self._phase_calibration_failed = True
                 self._clear_pending_input()
+                # Grace window so a stale Enter cannot dismiss the failure
+                # prompt in the same frame it appears.
+                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
             else:
                 self._finish_calibration()
             return
-
-        # 绘制呼吸效果风车
         _point = self._pupil_io.calibration_points[self._calibration_point_index]
         cx = int(_point[0] * self._screen_width) if _point[0] <= 1.0 else int(_point[0])
         cy = int(_point[1] * self._screen_height) if _point[1] <= 1.0 else int(_point[1])
-
         anim_idx = int(time_elapsed // (1 / (self.config.cali_target_animation_frequency * 10))) % 20
-        anim_idx = anim_idx if anim_idx < 10 else 19 - anim_idx  # Ping-pong effect
-        _max, _min = self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size
+        anim_idx = anim_idx if anim_idx < 10 else 19 - anim_idx
+        _max, _min = (self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size)
         size = int(_min + (_max - _min) * anim_idx / 9)
         self.ui.draw_image(self.config.cali_target_img, (cx - size // 2, cy - size // 2, size, size))
 
-
-    def draw(self, validate=False, bg_color=(255, 255, 255), hands_free=False,
-             skip_pos_adjust=False):
+    def draw(self, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False):
         """
         Run the calibration routine, blocking until it finishes.
 
@@ -518,21 +438,13 @@ class CalibrationUI:
                 on ``cali_mode``). Used when re-entering after the participant has already
                 been positioned once, which also means the camera preview is not drawn.
         """
-
         self.initialize_variables()
         self._hands_free = hands_free
         self._skip_pos_adjust = skip_pos_adjust
-
-        # Re-read from config so a mode change made before re-entry is picked up.
         self._cali_mode = getattr(self.config, 'cali_mode', 2)
-
-        # cali_mode == 0 disables validation and the instruction screen entirely
         if self._cali_mode == 0:
             validate = False
         self._need_validation = validate
-
-        # Optionally bypass head adjustment. Must run after initialize_variables()
-        # because that resets every phase flag.
         if self._skip_pos_adjust:
             self._phase_adjust_position = False
             if self._cali_mode > 0:
@@ -540,66 +452,48 @@ class CalibrationUI:
             else:
                 self._phase_calibration = True
                 if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
-                    self.config.calibration_listener.on_calibration_target_onset(
-                        self._calibration_point_index
-                    )
-
+                    self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
         self._clear_pending_input()
-        self._input_grace_until = time.time() + 0.4  # 400 ms
-        self._clear_frames_remaining = 5  # 前 5 帧每帧再清一次
-
+        self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
+        self._clear_frames_remaining = 5
         self.ui.set_mouse_visible(getattr(self.config, 'simulation_mode', 0) == 1)
-
         self._pupil_io._recalibration()
-
         while not self._exit:
             self.ui.before_draw(bg_color)
-
             if self._clear_frames_remaining > 0:
                 self._clear_pending_input()
                 self._clear_frames_remaining -= 1
-
             action = self.ui.check_action()
-
+            # Discard non-quit actions during the grace window so the same
+            # Enter press (or its OS autorepeat) cannot advance two screens
+            # back-to-back before the participant has seen the second one.
+            if action != 'quit' and time.time() < self._input_grace_until:
+                action = None
             if action == 'quit':
                 if self._cali_mode > 0:
-                    # ESC with a real calibration mode active always means:
-                    # switch to no-calibration mode, then re-run the routine so
-                    # recording can proceed with the tracker's default result.
                     self._fallback_to_no_cali_mode = True
-                # In both cases leave the current pass; the post-loop block
-                # decides whether to re-enter with cali_mode == 0 or just return.
                 self._exit = True
                 break
-
             elif action == 'continue':
                 if self._phase_adjust_position:
                     self._phase_adjust_position = False
                     if self._cali_mode > 0:
-                        # Show calibration instruction screen as before
                         self._calibration_preparing = True
+                        # Arm the grace window so the participant can actually
+                        # read the instruction screen before it is dismissible.
+                        self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
                     else:
-                        # Skip instruction screen: jump straight into calibration
                         self._phase_calibration = True
                         if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
-                            self.config.calibration_listener.on_calibration_target_onset(
-                                self._calibration_point_index)
+                            self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
                     self._clear_pending_input()
-
                 elif self._calibration_preparing:
-                    # Interactive only: the hands-free path auto-advances from
-                    # the render dispatch and never reaches this action handler.
                     self._calibration_preparing = False
                     self._phase_calibration = True
                     self._clear_pending_input()
-                    if (hasattr(self.config, 'calibration_listener')
-                            and self.config.calibration_listener):
-                        self.config.calibration_listener.on_calibration_target_onset(
-                            self._calibration_point_index
-                        )
-
+                    if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
+                        self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
                 elif self._phase_calibration_failed:
-                    # Accept the imperfect calibration and carry on.
                     self._clear_pending_input()
                     self._finish_calibration()
                 elif self._validation_preparing:
@@ -609,56 +503,38 @@ class CalibrationUI:
                 elif self._phase_validation and self._drawing_validation_result:
                     self._phase_validation = False
                     self._clear_pending_input()
-
             elif action == 'toggle_preview':
-                if self._phase_adjust_position and not self._skip_pos_adjust:
+                if self._phase_adjust_position and (not self._skip_pos_adjust):
                     self.config.face_previewing = not getattr(self.config, 'face_previewing', True)
-
             elif action == 'recali' and (self._drawing_validation_result or self._phase_calibration_failed):
                 self._phase_validation = False
                 self._drawing_validation_result = False
                 self._phase_calibration_failed = False
                 self.draw(self._need_validation, bg_color, self._hands_free)
                 return
-
             if self._phase_adjust_position:
-                if self.config.face_previewing and not self._skip_pos_adjust:
+                if self.config.face_previewing and (not self._skip_pos_adjust):
                     self._draw_previewer()
                 self._draw_adjust_position()
-
             elif self._calibration_preparing:
                 if self._hands_free:
-                    self._draw_text_center(
-                        getattr(self.config, 'instruction_hands_free_calibration',
-                                self.config.instruction_enter_calibration)
-                    )
-
+                    self._draw_text_center(getattr(self.config, 'instruction_hands_free_calibration', self.config.instruction_enter_calibration))
                     if self._preparing_hands_free_start == 0:
-                        # First frame of the preparing phase: start the audio and mark
-                        # the timestamp.
                         self.play_sound(self._sound_ins)
                         self._preparing_hands_free_start = time.time()
                     else:
-                        # Advance only after the audio has finished playing (or, if
-                        # audio is unavailable, after the fallback wait time).
-                        audio_done = (self._sound_ins is None
-                                      or self._sound_ins.get_num_channels() == 0)
-                        time_done = (time.time() - self._preparing_hands_free_start
-                                     > self._hands_free_preparing_wait_time)
+                        audio_done = self._sound_ins is None or self._sound_ins.get_num_channels() == 0
+                        time_done = time.time() - self._preparing_hands_free_start > self._hands_free_preparing_wait_time
                         if audio_done and time_done:
                             self.stop_sound(self._sound_ins)
                             self._preparing_hands_free_start = 0
                             self._calibration_preparing = False
                             self._phase_calibration = True
                             self._clear_pending_input()
-                            if (hasattr(self.config, 'calibration_listener')
-                                    and self.config.calibration_listener):
-                                self.config.calibration_listener.on_calibration_target_onset(
-                                    self._calibration_point_index
-                                )
+                            if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
+                                self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
                 else:
                     self._draw_text_center(self.config.instruction_enter_calibration)
-
             elif self._phase_calibration:
                 self._draw_calibration_point()
             elif self._phase_calibration_failed:
@@ -669,46 +545,29 @@ class CalibrationUI:
                 self._draw_validation_point()
             else:
                 self._exit = True
-
             self.ui.after_draw()
-
-        # Restore mouse visibility when exiting the calibration UI
         self.ui.set_mouse_visible(True)
-
-        # If ESC was pressed while a real calibration mode was active, fall back to
-        # no-calibration mode so recording can proceed.
         if self._fallback_to_no_cali_mode:
-            logger.info(
-                "Calibration aborted with cali_mode > 0; switching to no-calibration "
-                "mode and restarting calibration (no tracker reinit)."
-            )
+            logger.info('Calibration aborted with cali_mode > 0; switching to no-calibration mode and restarting calibration (no tracker reinit).')
             self.config.cali_mode = 0
             self._cali_mode = 0
             self._need_validation = False
-
             try:
                 ret = self._pupil_io.set_calibration_mode(0)
-                logger.info(f"[FALLBACK] set_calibration_mode(0) -> ret={ret}")
+                logger.info(f'[FALLBACK] set_calibration_mode(0) -> ret={ret}')
             except Exception:
-                logger.exception("set_calibration_mode(0) failed; cannot switch modes.")
+                logger.exception('set_calibration_mode(0) failed; cannot switch modes.')
                 self.stop_sound(self._sound_beep)
                 self.stop_sound(self._sound_ins)
                 self.stop_sound(self._sound_pos)
                 return
-
-            # Skip head adjustment on re-entry: the participant already went
-            # through it, so go straight into the (no-calibration) calibration phase.
-            self.draw(validate=False, bg_color=bg_color,
-                      hands_free=self._hands_free,
-                      skip_pos_adjust=True)
+            self.draw(validate=False, bg_color=bg_color, hands_free=self._hands_free, skip_pos_adjust=True)
             return
-
         self.stop_sound(self._sound_beep)
         self.stop_sound(self._sound_ins)
         self.stop_sound(self._sound_pos)
 
-    def draw_hands_free(self, validate=False, bg_color=(255, 255, 255),
-                        skip_pos_adjust=False):
+    def draw_hands_free(self, validate=False, bg_color=(255, 255, 255), skip_pos_adjust=False):
         """
         Run the calibration routine without requiring any input from the participant.
 
@@ -726,48 +585,38 @@ class CalibrationUI:
     def _draw_error_line(self, ground_truth_point, estimated_point, error_color):
         if estimated_point is None:
             return
-            
-        gt_x, gt_y = int(ground_truth_point[0]), int(ground_truth_point[1])
-        es_x, es_y = int(estimated_point[0]), int(estimated_point[1])
-        
-        self.ui.draw_text("+", self._font_name, 32, COLOR_GREEN, (gt_x - 20, gt_y - 20, 40, 40))
-        self.ui.draw_text("+", self._font_name, 32, error_color, (es_x - 20, es_y - 20, 40, 40))
+        gt_x, gt_y = (int(ground_truth_point[0]), int(ground_truth_point[1]))
+        es_x, es_y = (int(estimated_point[0]), int(estimated_point[1]))
+        self.ui.draw_text('+', self._font_name, 32, COLOR_GREEN, (gt_x - 20, gt_y - 20, 40, 40))
+        self.ui.draw_text('+', self._font_name, 32, error_color, (es_x - 20, es_y - 20, 40, 40))
         self.ui.draw_line(gt_x, gt_y, es_x, es_y, COLOR_BLACK, 1)
 
     def _draw_error_text(self, min_error, ground_truth_point, is_left=True):
         error_degrees = min_error
         height_position = 1
         if is_left:
-            error_text = f"L: {error_degrees:.2f}°"
+            error_text = f'L: {error_degrees:.2f}°'
         else:
-            error_text = f"R: {error_degrees:.2f}°"
+            error_text = f'R: {error_degrees:.2f}°'
             height_position += 1
-            
-        gt_x, gt_y = int(ground_truth_point[0]), int(ground_truth_point[1])
-        
+        gt_x, gt_y = (int(ground_truth_point[0]), int(ground_truth_point[1]))
         text_h = 24
         y_offset = text_h * height_position
-        
         self.ui.draw_text(error_text, self._font_name, 20, COLOR_BLACK, (gt_x - 100, gt_y + y_offset, 200, 20))
 
     def _draw_recali_and_continue_tips(self):
-        legend_texts = [
-            getattr(self.config, 'instruction_calibration_over', "Press 'Enter' to continue"),
-            getattr(self.config, 'instruction_recalibration', "Press 'R' to recalibrate")
-        ]
-        
+        legend_texts = [getattr(self.config, 'instruction_calibration_over', "Press 'Enter' to continue"), getattr(self.config, 'instruction_recalibration', "Press 'R' to recalibrate")]
         lang = getattr(self.config, '_lang', 'en-US')
-        
         if 'en-' in lang:
             x = self._screen_width - 720
             y = self._screen_height - 96
-        elif "zh-" in lang:
+        elif 'zh-' in lang:
             x = self._screen_width - 720
             y = self._screen_height - 96
-        elif "jp-" in lang:
+        elif 'jp-' in lang:
             x = self._screen_width - 720
             y = self._screen_height - 96
-        elif "ko-" in lang:
+        elif 'ko-' in lang:
             x = self._screen_width - 720
             y = self._screen_height - 96
         elif 'fr-' in lang:
@@ -779,24 +628,18 @@ class CalibrationUI:
         else:
             x = self._screen_width - 720
             y = self._screen_height - 96
-            
         for content in legend_texts:
-            for split_text in content.split("\n"):
+            for split_text in content.split('\n'):
                 self.ui.draw_text(split_text, self._font_name, 20, COLOR_BLACK, (x, y - 10, 800, 20), align='left')
                 y += 20 + 3
 
     def _draw_legend(self):
-        legend_texts = [
-            getattr(self.config, 'legend_target', "Target"), 
-            getattr(self.config, 'legend_left_eye', "Left Eye"), 
-            getattr(self.config, 'legend_right_eye', "Right Eye")
-        ]
+        legend_texts = [getattr(self.config, 'legend_target', 'Target'), getattr(self.config, 'legend_left_eye', 'Left Eye'), getattr(self.config, 'legend_right_eye', 'Right Eye')]
         color_list = [COLOR_GREEN, COLOR_CRIMSON, COLOR_CORAL]
         x = 128
         y = self._screen_height - 128
-
         for n, content in enumerate(legend_texts):
-            self.ui.draw_text("+", self._font_name, 20, color_list[n], (x - 10, y - 10, 20, 20))
+            self.ui.draw_text('+', self._font_name, 20, color_list[n], (x - 10, y - 10, 20, 20))
             _x = x + 15
             self.ui.draw_text(content, self._font_name, 20, COLOR_BLACK, (_x, y - 10, 400, 20), align='left')
             y += 20 + 3
@@ -815,36 +658,24 @@ class CalibrationUI:
             if self._n_validation == 1:
                 self._repeat_calibration_point()
             else:
-                if self._hands_free and not self._validation_finished_timer:
+                if self._hands_free and (not self._validation_finished_timer):
                     self._validation_finished_timer = time.time()
-                elif self._hands_free and (time.time() - self._validation_finished_timer > 3):
+                elif self._hands_free and time.time() - self._validation_finished_timer > 3:
                     self._phase_validation = False
-
-                # 画图和显示误差
                 for idx in range(len(self._validation_points)):
                     gt_pt = self._validation_points[idx]
-
                     if self._pupil_io.config.active_eye in [-1, 'left', 0, 'bino']:
-                        res = self._calculator.calculate_error_by_sliding_window(
-                            gt_pt, self._validation_left_sample_store[idx],
-                            self._validation_left_eye_distance_store[idx]
-                        )
-                        if res and res["min_error"] < float('inf'):
-                            self._draw_error_line(gt_pt, res["min_error_es_point"], COLOR_CRIMSON)
-                            self._draw_error_text(res["min_error"], gt_pt, is_left=True)
-
+                        res = self._calculator.calculate_error_by_sliding_window(gt_pt, self._validation_left_sample_store[idx], self._validation_left_eye_distance_store[idx])
+                        if res and res['min_error'] < float('inf'):
+                            self._draw_error_line(gt_pt, res['min_error_es_point'], COLOR_CRIMSON)
+                            self._draw_error_text(res['min_error'], gt_pt, is_left=True)
                     if self._pupil_io.config.active_eye in [1, 'right', 0, 'bino']:
-                        res = self._calculator.calculate_error_by_sliding_window(
-                            gt_pt, self._validation_right_sample_store[idx],
-                            self._validation_right_eye_distance_store[idx]
-                        )
-                        if res and res["min_error"] < float('inf'):
-                            self._draw_error_line(gt_pt, res["min_error_es_point"], COLOR_CORAL)
-                            self._draw_error_text(res["min_error"], gt_pt, is_left=False)
-
+                        res = self._calculator.calculate_error_by_sliding_window(gt_pt, self._validation_right_sample_store[idx], self._validation_right_eye_distance_store[idx])
+                        if res and res['min_error'] < float('inf'):
+                            self._draw_error_line(gt_pt, res['min_error_es_point'], COLOR_CORAL)
+                            self._draw_error_text(res['min_error'], gt_pt, is_left=False)
                 self._draw_legend()
                 self._draw_recali_and_continue_tips()
-
                 if not self._drawing_validation_result:
                     self._clear_pending_input()
                 self._drawing_validation_result = True
@@ -853,7 +684,6 @@ class CalibrationUI:
                 self.stop_sound(self._sound_beep)
                 self.play_sound(self._sound_beep)
                 self._validation_timer = time.time()
-
             time_elapsed = time.time() - self._validation_timer
             if time_elapsed > 1.5:
                 self._calibration_drawing_list.pop()
@@ -865,15 +695,11 @@ class CalibrationUI:
                 idx = self._calibration_drawing_list[-1]
                 pt = self._validation_points[idx]
                 _status, _l_samp, _r_samp, _, _, _ = self._pupil_io.estimate_gaze()
-
-                # 绘制靶点动画
                 anim_idx = int(time_elapsed // (1 / (self.config.cali_target_animation_frequency * 10))) % 20
                 anim_idx = anim_idx if anim_idx < 10 else 19 - anim_idx
-                _max, _min = self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size
+                _max, _min = (self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size)
                 size = int(_min + (_max - _min) * anim_idx / 9)
-                self.ui.draw_image(self.config.cali_target_img,
-                                   (int(pt[0] - size // 2), int(pt[1] - size // 2), size, size))
-
+                self.ui.draw_image(self.config.cali_target_img, (int(pt[0] - size // 2), int(pt[1] - size // 2), size, size))
                 if _l_samp[13] == 1:
                     self._validation_left_sample_store[idx].append([_l_samp[0], _l_samp[1]])
                     self._validation_left_eye_distance_store[idx].append(math.fabs(_l_samp[5]) / 10)
@@ -892,31 +718,26 @@ class CalibrationUI:
         report can be drawn.
         """
         for idx in range(len(self._validation_points)):
-            l_sam, r_sam = self._validation_left_sample_store[idx], self._validation_right_sample_store[idx]
+            l_sam, r_sam = (self._validation_left_sample_store[idx], self._validation_right_sample_store[idx])
             trk_l = self._pupil_io.config.active_eye in [-1, 'left', 0, 'bino']
             trk_r = self._pupil_io.config.active_eye in [1, 'right', 0, 'bino']
-
             needs_repeat = False
-            if (len(l_sam) <= 5 and trk_l) or (len(r_sam) <= 5 and trk_r):
+            if len(l_sam) <= 5 and trk_l or (len(r_sam) <= 5 and trk_r):
                 needs_repeat = True
             else:
                 if trk_l:
-                    res = self._calculator.calculate_error_by_sliding_window(
-                        self._validation_points[idx], l_sam, self._validation_left_eye_distance_store[idx]
-                    )
-                    if res["min_error"] > self._error_threshold: needs_repeat = True
+                    res = self._calculator.calculate_error_by_sliding_window(self._validation_points[idx], l_sam, self._validation_left_eye_distance_store[idx])
+                    if res['min_error'] > self._error_threshold:
+                        needs_repeat = True
                 if trk_r:
-                    res = self._calculator.calculate_error_by_sliding_window(
-                        self._validation_points[idx], r_sam, self._validation_right_eye_distance_store[idx]
-                    )
-                    if res["min_error"] > self._error_threshold: needs_repeat = True
-
+                    res = self._calculator.calculate_error_by_sliding_window(self._validation_points[idx], r_sam, self._validation_right_eye_distance_store[idx])
+                    if res['min_error'] > self._error_threshold:
+                        needs_repeat = True
             if needs_repeat:
                 self._validation_left_sample_store[idx].clear()
                 self._validation_left_eye_distance_store[idx].clear()
                 self._validation_right_sample_store[idx].clear()
                 self._validation_right_eye_distance_store[idx].clear()
                 self._calibration_drawing_list.append(idx)
-
         if not self._calibration_drawing_list:
             self._n_validation = 2
