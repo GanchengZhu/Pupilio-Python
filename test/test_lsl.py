@@ -46,25 +46,36 @@ class TestLSLChannelSpecifications:
 
 
 class TestClockSync:
-    def test_clock_sync_monotonicity_and_offset(self):
+    def test_clock_sync_monotonicity_and_offset_nanoseconds(self):
+        # Real PupilioET / DeepGazeET timestamps are in nanoseconds.
         sync = ClockSync()
         t0_clock = 1000.0
-        hw_t0 = 50000  # 50 sec
+        hw_t0 = 50_000_000_000  # 50 sec in ns
 
         # First sample establishes offset
         lsl_t0 = sync.get_lsl_time(hw_t0, t0_clock)
         assert abs(lsl_t0 - t0_clock) < 1e-4
 
-        # Subsequent sample: +10 ms hardware time
-        hw_t1 = 50010
+        # Subsequent sample: +10 ms (10,000,000 ns) hardware time
+        hw_t1 = 50_010_000_000
         lsl_t1 = sync.get_lsl_time(hw_t1, t0_clock + 0.0105)
         assert abs(lsl_t1 - (t0_clock + 0.010)) < 1e-4
         assert lsl_t1 >= lsl_t0
+
+    def test_clock_sync_explicit_milliseconds(self):
+        sync = ClockSync(timestamp_unit="ms")
+        t0_clock = 1000.0
+        lsl_t0 = sync.get_lsl_time(50000, t0_clock)
+        lsl_t1 = sync.get_lsl_time(50010, t0_clock + 0.0105)
+        assert abs(lsl_t0 - t0_clock) < 1e-4
+        assert abs(lsl_t1 - (t0_clock + 0.010)) < 1e-4
 
     def test_clock_sync_fallback_on_zero_timestamp(self):
         sync = ClockSync()
         t = sync.get_lsl_time(0, 123.456)
         assert t == 123.456
+        # Fallback must preserve monotonicity if local clock jitters backward
+        assert sync.get_lsl_time(0, 120.0) == 123.456
 
 
 class TestLSLStreamingSimulation:

@@ -91,16 +91,22 @@ class TestCalibrationMode:
         "value, expected",
         [
             (2, CalibrationMode.TWO_POINTS),
-            (4, CalibrationMode.FOUR_POINTS),
             (5, CalibrationMode.FIVE_POINTS),
+            (9, CalibrationMode.NINE_POINTS),
             (CalibrationMode.TWO_POINTS, CalibrationMode.TWO_POINTS),
-            (CalibrationMode.FOUR_POINTS, CalibrationMode.FOUR_POINTS),
             (CalibrationMode.FIVE_POINTS, CalibrationMode.FIVE_POINTS),
+            (CalibrationMode.NINE_POINTS, CalibrationMode.NINE_POINTS),
         ],
     )
     def test_accepts_ints_and_enum_members(self, config, value, expected):
         config.cali_mode = value
         assert config.cali_mode == expected
+
+    @pytest.mark.parametrize("value", [4, CalibrationMode.FOUR_POINTS])
+    def test_deprecated_four_point_maps_to_five_with_warning(self, config, value):
+        with pytest.warns(DeprecationWarning, match="4-point calibration is deprecated"):
+            config.cali_mode = value
+        assert config.cali_mode == CalibrationMode.FIVE_POINTS
 
     def test_accepts_zero_as_no_calibration(self, config):
         # 0 maps to CalibrationMode.NO_CALI, which cali_graphics uses to skip
@@ -237,3 +243,15 @@ class TestInstructionLanguage:
     def test_language_choice_is_remembered(self, config):
         config.instruction_language("ko-KR")
         assert config._lang == "ko-KR"
+
+    def test_default_language_matches_english_instructions(self, config):
+        assert config._lang == "en-US"
+        config.cali_mode = 5
+        assert config._lang == "en-US"
+        assert "Five" in config.instruction_enter_calibration
+
+    def test_zh_shorthand_and_non_string_rejected(self, config):
+        config.instruction_language("zh")
+        assert config._lang == "zh"
+        with pytest.raises(ValueError):
+            config.instruction_language(None)

@@ -28,3 +28,14 @@ example/play_ground.py
 example/calibration_listener/uservo_listener.py
 example/calibration_listener/eye_movement.csv
 example/calibration_listener/log_et
+.venv/
+log_et/
+pupilio/log_et/
+*.pyc
+**/__pycache__/
+example/picture_viewing/data
+example/quick_start/data
+example/lsl/data
+example/face_previewer/data
+example/fixation_stability/data
+example/custom_config/data

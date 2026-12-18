@@ -154,8 +154,8 @@ class Calculator:
 
         :param screen_width: Screen width in pixels.
         :param screen_height: Screen height in pixels.
-        :param physical_screen_width: Physical screen width in inches.
-        :param physical_screen_height: Physical screen height in inches.
+        :param physical_screen_width: Physical screen width in centimetres.
+        :param physical_screen_height: Physical screen height in centimetres.
         :param model_name: Optional tracker model name; stored for reference only and not
             used in any calculation. Accepted so callers can forward a configuration dict
             (e.g. ``LocalConfig.dp_config``) without filtering out unused keys.

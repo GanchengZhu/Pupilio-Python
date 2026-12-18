@@ -51,7 +51,7 @@ data_dir = 'data'
 out_dir = 'output'
 
 # Eye to use for event detection.
-# Common values: 'left', 'right', 'both'.
+# Supported values: 'left', 'right', 'bino'.
 which_eye = 'right'
 
 

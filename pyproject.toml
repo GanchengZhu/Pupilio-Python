@@ -11,7 +11,7 @@ requires-python = ">=3.8"
 authors = [
     { name = "Pupilio", email = "zhugc2016@gmail.com" },
 ]
-license = "CC-BY-4.0"
+license = "LicenseRef-Proprietary"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",
@@ -27,6 +27,7 @@ dependencies = [
     "numpy",
     "pygame",
     "opencv-python",
+    "Pillow",
 ]
 
 [project.urls]
@@ -36,6 +37,9 @@ Repository = "https://github.com/GanchengZhu/Pupilio"
 [project.optional-dependencies]
 psychopy = [
     "psychopy",
+]
+lsl = [
+    "pylsl",
 ]
 dev = [
     "pytest>=7.0",
@@ -49,7 +53,7 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["pupilio*"]
-namespaces = true
+namespaces = false
 
 [tool.setuptools.package-data]
 "*" = ["*.dll", "*.png", "*.wav"]

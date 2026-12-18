@@ -184,6 +184,10 @@ class UIBackend:
         """
         raise NotImplementedError
 
+    def cleanup(self):
+        """Optional hook called when CalibrationUI finishes or aborts."""
+        pass
+
 class PsychoPyUIBackend(UIBackend):
     """
     :class:`UIBackend` implementation for a PsychoPy ``Window``.
@@ -212,13 +216,18 @@ class PsychoPyUIBackend(UIBackend):
         self.pacer = FramePacer(getattr(config, 'render_fps', 60))
         self.target_path = str(Path(config.cali_target_img).resolve())
         self.target_maximum = config.cali_target_img_maximum_size
+        self._orig_win_color = getattr(win, 'color', None)
         self._background = None
         self._calibration_points = None
         for asset in (config.cali_target_img, config.cali_frowning_face_img, config.cali_smiling_face_img):
             self._get_image_stim(asset)
 
     def pixel_to_psychopy_coordinate(self, x, y):
-        return self.viewport.psychopy_position(x, y)
+        viewport = getattr(self, 'viewport', None)
+        if viewport is not None:
+            return viewport.psychopy_position(x, y)
+        w, h = self.win.size
+        return (x - w / 2, h / 2 - y)
 
     def draw_circle(self, x, y, radius, color, line_width=0):
         self.circle_stim.pos = self.pixel_to_psychopy_coordinate(x, y)
@@ -244,7 +253,8 @@ class PsychoPyUIBackend(UIBackend):
             with Image.open(path) as source:
                 image = source.convert('RGBA')
             limit = max(128, self.target_maximum * 2) if path == self.target_path else 512
-            image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+            resample = getattr(Image, 'Resampling', Image).LANCZOS
+            image.thumbnail((limit, limit), resample)
             self.image_cache[path] = self.visual.ImageStim(self.win, image=image, mask=None, units='pix', interpolate=True)
         return self.image_cache[path]
 
@@ -280,18 +290,20 @@ class PsychoPyUIBackend(UIBackend):
         self.rect_stim.draw()
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
-        key = (font_name, font_size, tuple(text_color), tuple(rect), align)
+        wrap_width = min(960, max(1, rect[2]))
+        # Exclude dynamic (x, y) position from cache key so moving text
+        # (e.g., head-adjustment guidance following face position) reuses the
+        # cached TextStim instead of allocating a new GL texture every frame.
+        key = (text, font_name, font_size, tuple(text_color), wrap_width, align)
         stim = self.text_slots.get(key)
         if stim is None:
             left = align in ('left', 'left-top')
-            stim = self.visual.TextStim(self.win, text=text, font=font_name, height=font_size, color=text_color, colorSpace='rgb255', units='pix', wrapWidth=min(960, max(1, rect[2])), anchorHoriz='left' if left else align, anchorVert='top' if align == 'left-top' else 'center', alignText='left' if left else align)
+            stim = self.visual.TextStim(self.win, text=text, font=font_name, height=font_size, color=text_color, colorSpace='rgb255', units='pix', wrapWidth=wrap_width, anchorHoriz='left' if left else align, anchorVert='top' if align == 'left-top' else 'center', alignText='left' if left else align)
             self.text_slots[key] = stim
             if len(self.text_slots) > self.MAX_TEXT_CACHE:
                 self.text_slots.popitem(last=False)
         else:
             self.text_slots.move_to_end(key)
-            if stim.text != text:
-                stim.text = text
         x = rect[0] if align in ('left', 'left-top') else rect[0] + rect[2] if align == 'right' else rect[0] + rect[2] / 2
         y = rect[1] if align == 'left-top' else rect[1] + rect[3] / 2
         stim.pos = self.pixel_to_psychopy_coordinate(x, y)
@@ -305,29 +317,31 @@ class PsychoPyUIBackend(UIBackend):
         if self._calibration_points is not None:
             require_visible_targets(self._calibration_points, self.viewport,
                                     self.target_maximum / 2 + 1)
-        new_color = tuple(float(v) / 127.5 - 1 for v in bg_color)
-        if new_color != self._background:
-            self.win.color = new_color
-            self._background = tuple(bg_color)
+        bg_tuple = tuple(bg_color)
+        if bg_tuple != self._background:
+            if getattr(self.win, 'colorSpace', 'rgb') == 'rgb255':
+                self.win.color = bg_tuple
+            else:
+                self.win.color = tuple(float(v) / 127.5 - 1.0 for v in bg_tuple)
+            self._background = bg_tuple
         # Always clear, even if the colour is unchanged, so no pixels from the
         # previous screen (e.g. the instruction text) survive into this frame.
         self.win.clearBuffer()
 
-    # def before_draw(self, bg_color):
-    #     self.viewport = self.desktop.viewport(self.win)
-    #     if self._calibration_points is not None:
-    #         require_visible_targets(self._calibration_points, self.viewport, self.target_maximum / 2 + 1)
-    #     if tuple(bg_color) != self._background:
-    #         self.win.color = tuple((float(v) / 127.5 - 1 for v in bg_color))
-    #         self._background = tuple(bg_color)
-    #         self.win.clearBuffer()
+    def cleanup(self):
+        if self._orig_win_color is not None:
+            try:
+                self.win.color = self._orig_win_color
+                self._background = None
+            except Exception:
+                pass
 
     def after_draw(self):
         self.pacer.wait()
         self.win.flip()
 
     def check_action(self):
-        if self.event.getKeys(keyList=['f10']) or getattr(self.win.backend.winHandle, 'has_exit', False):
+        if 'f10' in self.event.getKeys(keyList=['f10']) or getattr(self.win.backend.winHandle, 'has_exit', False):
             raise UserAbort('F10/window close requested')
         keys = self.event.getKeys(keyList=['return', 'space', 'r', 'q', 'escape', 'p'])
         if 'q' in keys or 'escape' in keys:
@@ -389,15 +403,23 @@ class PyGameUIBackend(UIBackend):
     images are cached by path because the calibration target is redrawn every frame.
     """
 
-    def __init__(self, win):
+    MAX_SCALED_IMAGE_CACHE = 64
+
+    def __init__(self, win, config=None):
         """
         Args:
             win (pygame.Surface): Display surface to draw on.
+            config (DefaultConfig, optional): Optional configuration (uses render_fps if set).
         """
         super().__init__(win)
         import pygame
         self.pygame = pygame
         self._image_cache = {}
+        self._scaled_image_cache = OrderedDict()
+        self._texture_cache = {}
+        self._texture_src = {}
+        self._font_cache = {}
+        self.pacer = FramePacer(getattr(config, 'render_fps', 60) if config is not None else 60)
         if platform.system().lower() == 'windows':
             import ctypes
             try:
@@ -418,38 +440,60 @@ class PyGameUIBackend(UIBackend):
     def draw_image(self, img_path: str, rect: Tuple[int, int, int, int]):
         if img_path not in self._image_cache:
             self._image_cache[img_path] = self.pygame.image.load(img_path).convert_alpha()
-        image = self._image_cache[img_path]
-        scaled_image = self.pygame.transform.smoothscale(image, (int(rect[2]), int(rect[3])))
+        target_w, target_h = max(1, int(rect[2])), max(1, int(rect[3]))
+        scale_key = (img_path, target_w, target_h)
+        scaled_image = self._scaled_image_cache.get(scale_key)
+        if scaled_image is None:
+            image = self._image_cache[img_path]
+            scaled_image = self.pygame.transform.smoothscale(image, (target_w, target_h))
+            self._scaled_image_cache[scale_key] = scaled_image
+            if len(self._scaled_image_cache) > self.MAX_SCALED_IMAGE_CACHE:
+                self._scaled_image_cache.popitem(last=False)
+        else:
+            self._scaled_image_cache.move_to_end(scale_key)
         self.win.blit(scaled_image, (int(rect[0]), int(rect[1])))
 
     def draw_texture(self, img: np.ndarray, rect: Tuple[int, int, int, int]):
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        transposed_img = np.transpose(rgb, (1, 0, 2))
-        surface = self.pygame.surfarray.make_surface(transposed_img)
-        scaled_surface = self.pygame.transform.scale(surface, (int(rect[2]), int(rect[3])))
-        self.win.blit(scaled_surface, (int(rect[0]), int(rect[1])))
+        target_w, target_h = max(1, int(rect[2])), max(1, int(rect[3]))
+        key = (int(rect[0]), int(rect[1]), target_w, target_h)
+        if self._texture_src.get(key) is not img or key not in self._texture_cache:
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            transposed_img = np.transpose(rgb, (1, 0, 2))
+            surface = self.pygame.surfarray.make_surface(transposed_img)
+            self._texture_cache[key] = self.pygame.transform.scale(surface, (target_w, target_h))
+            self._texture_src[key] = img
+        self.win.blit(self._texture_cache[key], (int(rect[0]), int(rect[1])))
 
     def draw_rect(self, rect, color, line_width):
         self.pygame.draw.rect(self.win, color, (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])), int(line_width))
 
     def _get_font(self, font_name, font_size):
+        cache_key = (font_name, int(font_size))
+        cached = self._font_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        resolved = None
         try:
             font = self.pygame.font.SysFont(font_name, font_size)
             if font:
-                return font
+                resolved = font
         except Exception:
             pass
-        import platform, os
-        if platform.system().lower() == 'windows':
+        if resolved is None and platform.system().lower() == 'windows':
+            import os
             windir = os.environ.get('WINDIR', 'C:\\Windows')
             font_paths = [os.path.join(windir, 'Fonts', 'msyh.ttc'), os.path.join(windir, 'Fonts', 'msyh.ttf'), os.path.join(windir, 'Fonts', 'simhei.ttf'), os.path.join(windir, 'Fonts', 'simsun.ttc'), os.path.join(windir, 'Fonts', 'msgothic.ttc'), os.path.join(windir, 'Fonts', 'malgun.ttf')]
             for fp in font_paths:
                 if os.path.exists(fp):
                     try:
-                        return self.pygame.font.Font(fp, font_size)
+                        resolved = self.pygame.font.Font(fp, font_size)
+                        break
                     except Exception:
                         pass
-        return self.pygame.font.Font(None, font_size)
+        if resolved is None:
+            resolved = self.pygame.font.Font(None, font_size)
+        self._font_cache[cache_key] = resolved
+        return resolved
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
         font = self._get_font(font_name, font_size)
@@ -465,9 +509,11 @@ class PyGameUIBackend(UIBackend):
         if align == 'center':
             text_rect.center = (rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
         elif align == 'left':
+            text_rect.midleft = (rect[0], rect[1] + rect[3] // 2)
+        elif align == 'left-top':
             text_rect.topleft = (rect[0], rect[1])
         elif align == 'right':
-            text_rect.topright = (rect[0] + rect[2], rect[1])
+            text_rect.midright = (rect[0] + rect[2], rect[1] + rect[3] // 2)
         self.win.blit(text_surface, text_rect)
 
     def get_screen_size(self):
@@ -477,6 +523,7 @@ class PyGameUIBackend(UIBackend):
         self.win.fill(bg_color)
 
     def after_draw(self):
+        self.pacer.wait()
         self.pygame.display.flip()
 
     def check_action(self):
@@ -484,6 +531,8 @@ class PyGameUIBackend(UIBackend):
             if event.type == self.pygame.QUIT:
                 return 'quit'
             if event.type == self.pygame.KEYDOWN:
+                if event.key == self.pygame.K_F10:
+                    raise UserAbort('F10 requested')
                 if event.key in [self.pygame.K_q, self.pygame.K_ESCAPE]:
                     return 'quit'
                 if event.key in [self.pygame.K_RETURN, self.pygame.K_SPACE]:

@@ -29,10 +29,19 @@
 # Author: GC Zhu
 # Email: zhugc2016@gmail.com
 import ctypes
+import math
 import os
 import platform
+import sys
 
 from .misc import ET_ReturnCode
+
+
+def _encode_native_path(path) -> bytes:
+    """Encode a filesystem path for the native C/C++ API."""
+    path_str = os.fspath(path)
+    encoding = 'mbcs' if sys.platform == 'win32' else 'utf-8'
+    return path_str.encode(encoding)
 
 
 class EventDetection:
@@ -47,36 +56,29 @@ class EventDetection:
 
     def __init__(self, simulation_mode: bool = False):
         """Initialize EventDetection by loading PupilioET.dll (or DummyPupilioET.dll) depending on platform."""
+        self._dll_dir_handle = None
         if platform.system().lower() == 'windows':
             _current_dir = os.path.abspath(os.path.dirname(__file__))
             _lib_dir = os.path.join(_current_dir, "lib")
 
-            # Add DLL search path (for dependencies)
-            os.add_dll_directory(_lib_dir)
-            os.environ['PATH'] += ';' + _lib_dir
+            # Add DLL search path (for dependencies) and keep the handle alive
+            self._dll_dir_handle = os.add_dll_directory(_lib_dir)
+            path_entries = os.environ.get('PATH', '').split(os.pathsep)
+            if _lib_dir not in path_entries:
+                os.environ['PATH'] = (
+                    _lib_dir + os.pathsep + os.environ.get('PATH', '')
+                    if os.environ.get('PATH') else _lib_dir
+                )
 
-            # Load DLL based on simulation_mode
+            # Load strictly the requested DLL (never silently substitute Dummy DLL)
             dll_name = 'DummyPupilioET.dll' if simulation_mode else 'PupilioET.dll'
             _dll_path = os.path.join(_lib_dir, dll_name)
             if not os.path.exists(_dll_path):
-                alt_name = 'PupilioET.dll' if simulation_mode else 'DummyPupilioET.dll'
-                alt_path = os.path.join(_lib_dir, alt_name)
-                if os.path.exists(alt_path):
-                    _dll_path = alt_path
-                else:
-                    raise FileNotFoundError(f"DLL not found: {_dll_path}")
+                raise FileNotFoundError(f"DLL not found: {_dll_path}")
 
-            try:
-                self._et_native_lib = ctypes.CDLL(_dll_path, winmode=0)
-            except OSError:
-                # Fallback to DummyPupilioET.dll if PupilioET.dll dependencies are missing
-                dummy_path = os.path.join(_lib_dir, 'DummyPupilioET.dll')
-                if os.path.exists(dummy_path):
-                    self._et_native_lib = ctypes.CDLL(dummy_path, winmode=0)
-                else:
-                    raise
+            self._et_native_lib = ctypes.CDLL(_dll_path, winmode=0)
         else:
-            raise Exception(f"Not supported platform: {platform.system()}")
+            raise RuntimeError(f"Unsupported platform: {platform.system()}")
 
         # Define argument and return types
         # int pupil_io_event_detection(const char*, const char*, const char*, int, float)
@@ -88,56 +90,79 @@ class EventDetection:
             ctypes.c_float  # dispersion_threshold
         ]
         self._et_native_lib.pupil_io_event_detection.restype = ctypes.c_int
+        if hasattr(self._et_native_lib, 'pupil_io_get_last_error'):
+            self._et_native_lib.pupil_io_get_last_error.argtypes = []
+            self._et_native_lib.pupil_io_get_last_error.restype = ctypes.c_char_p
 
-    def detect(self, data_path: str, output_dir: str, which_eye: str,
+    def _get_last_error(self) -> str:
+        if hasattr(self._et_native_lib, 'pupil_io_get_last_error'):
+            raw = self._et_native_lib.pupil_io_get_last_error()
+            if raw:
+                return raw.decode('utf-8', errors='replace')
+        return ""
+
+    def detect(self, data_path, output_dir, which_eye: str,
                minimum_duration: int = 80, dispersion_threshold: float = 1.0) -> bool:
         """
         Run event detection on a gaze data CSV file.
 
         Args:
-            data_path (str): Path to the gaze data CSV file.
-            output_dir (str): Directory to save detection results.
+            data_path (str | os.PathLike): Path to the gaze data CSV file.
+            output_dir (str | os.PathLike): Directory to save detection results.
             which_eye (str): "left", "right", or "bino".
-            minimum_duration (int): Minimum fixation duration (>0).
-            dispersion_threshold (float): Dispersion threshold (>0).
+            minimum_duration (int): Minimum fixation duration (> 0, in ms).
+            dispersion_threshold (float): Dispersion threshold (> 0, in degrees).
 
         Returns:
-            bool: True if detection succeeded, otherwise raises an Exception.
+            bool: True if detection succeeded, otherwise raises an exception.
 
         Raises:
             ValueError: For invalid input parameters.
             RuntimeError: For detection errors returned from the DLL.
         """
-        # ===== 参数检查 =====
-        if not os.path.exists(data_path):
-            raise ValueError(f"Input file not found: {data_path}")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir, exist_ok=True)
-        if which_eye not in ("left", "right", "bino"):
-            raise ValueError(f"Invalid which_eye: {which_eye}")
-        if minimum_duration <= 0:
-            raise ValueError("minimum_duration must be > 0")
-        if dispersion_threshold <= 0:
-            raise ValueError("dispersion_threshold must be > 0")
+        # ===== Parameter validation =====
+        data_path_str = os.fspath(data_path)
+        output_dir_str = os.fspath(output_dir)
 
-        # ===== 调用 C++ DLL =====
+        if not os.path.isfile(data_path_str):
+            raise ValueError(f"Input file not found: {data_path_str}")
+        if not isinstance(which_eye, str) or which_eye not in ("left", "right", "bino"):
+            raise ValueError(f"Invalid which_eye: {which_eye}")
+        if isinstance(minimum_duration, bool) or not isinstance(minimum_duration, int) or minimum_duration <= 0:
+            raise ValueError("minimum_duration must be a positive integer (> 0)")
+        if (
+            isinstance(dispersion_threshold, bool)
+            or not isinstance(dispersion_threshold, (int, float))
+            or not math.isfinite(dispersion_threshold)
+            or dispersion_threshold <= 0
+        ):
+            raise ValueError("dispersion_threshold must be a positive finite number (> 0)")
+
+        if os.path.exists(output_dir_str) and not os.path.isdir(output_dir_str):
+            raise ValueError(f"Output path exists and is not a directory: {output_dir_str}")
+        if not os.path.exists(output_dir_str):
+            os.makedirs(output_dir_str, exist_ok=True)
+
+        # ===== Call C++ DLL =====
         ret = self._et_native_lib.pupil_io_event_detection(
-            data_path.encode("gbk"),
-            output_dir.encode("gbk"),
-            which_eye.encode("gbk"),
+            _encode_native_path(data_path_str),
+            _encode_native_path(output_dir_str),
+            which_eye.encode("ascii"),
             ctypes.c_int(minimum_duration),
             ctypes.c_float(dispersion_threshold)
         )
 
-        # ===== 返回码处理 =====
+        # ===== Return code handling =====
         if ret == ET_ReturnCode.ET_SUCCESS:
-            # print("[Info] Event detection completed successfully.")
             return True
-        elif ret == ET_ReturnCode.ET_INVALID_PATH:
-            raise RuntimeError("Invalid file or output directory path.")
+
+        detail = self._get_last_error()
+        suffix = f" ({detail})" if detail else ""
+        if ret == ET_ReturnCode.ET_INVALID_PATH:
+            raise RuntimeError(f"Invalid file or output directory path.{suffix}")
         elif ret == ET_ReturnCode.ET_INVALID_PARAM:
-            raise RuntimeError("Invalid parameter passed to event detection.")
+            raise RuntimeError(f"Invalid parameter passed to event detection.{suffix}")
         elif ret == ET_ReturnCode.ET_EXCEPTION:
-            raise RuntimeError(f"An internal exception occurred during event detection.")
+            raise RuntimeError(f"An internal exception occurred during event detection.{suffix}")
         else:
-            raise RuntimeError(f"Unknown return code: {ret}")
+            raise RuntimeError(f"Unknown return code: {ret}{suffix}")

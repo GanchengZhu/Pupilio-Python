@@ -77,8 +77,8 @@ def main():
         pupil_io.set_trigger(201)
         time.sleep(1.5)
 
-        # Return the trigger channel to idle before the next event window
-        pupil_io.set_trigger(0)
+        # Note: each trigger is emitted as a single-sample pulse in LSL and
+        # automatically returns to 0 on subsequent samples (valid codes: 1-65535).
 
         # Send an experiment end annotation
         pupil_io.send_lsl_marker("EXPERIMENT_END")

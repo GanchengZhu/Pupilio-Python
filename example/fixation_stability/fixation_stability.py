@@ -72,7 +72,10 @@ win = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT), FULLSCREEN | HWSURF
 pygame.mouse.set_visible(False)  # Hide the system mouse cursor
 
 # Font for the L / R labels, created once and reused every frame
-label_font = pygame.font.SysFont('Arial', LABEL_FONT_SIZE, bold=True)
+try:
+    label_font = pygame.font.SysFont('Arial', LABEL_FONT_SIZE, bold=True)
+except Exception:
+    label_font = pygame.font.Font(None, LABEL_FONT_SIZE)
 
 # Configure the eye tracker
 config = DefaultConfig()
@@ -109,7 +112,7 @@ def get_gaze_data():
     - Visual angle in vector form (x, y, z) for each eye
     - Pixels per degree (x, y) for each eye
     - Validity flag (0=invalid, 1=valid) for each eye
-    - Timestamp in milliseconds
+    - Timestamp in nanoseconds
 
     Returns:
         tuple: (status, left_eye, right_eye, bino_eye, timestamp, trigger)
@@ -137,7 +140,7 @@ def get_gaze_data():
         [1]   = binocular gaze position y (0-1080)
         [2-9] = currently unused
 
-        timestamp: time in milliseconds
+        timestamp: time in nanoseconds
         trigger: trigger value (0 if none)
     """
     status, left_eye, right_eye, bino_eye, timestamp, trigger = pupil_io.estimate_gaze()

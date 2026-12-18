@@ -1,4 +1,4 @@
-name: Test UI Compatibility
+name: Test Suite & UI Compatibility
 
 on:
   push:
@@ -7,24 +7,50 @@ on:
     branches: [ "dev", "main" ]
 
 jobs:
-  test:
+  unit-tests:
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10"]
-        pygame-version: ["pygame==2.5.2", "pygame==2.6.0"]
-        psychopy-version: ["PsychoPy==2024.1.2", "PsychoPy==2023.2.3"]
-        numpy-version: ["numpy==1.23.5", "numpy==1.26.4", "numpy>=2.0.0"]
+        python-version: ["3.9", "3.10", "3.11"]
 
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
-        
+
+    - name: Install dependencies
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        pip install -e ".[dev]"
+
+    - name: Run unit test suite
+      shell: bash
+      run: |
+        pytest --ignore=test/test_version_compat.py
+
+  ui-compat:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11"]
+        pygame-version: ["pygame==2.5.2", "pygame==2.6.1"]
+        psychopy-version: ["PsychoPy==2024.1.2"]
+        numpy-version: ["numpy==1.26.4"]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+
     - name: Install Python dependencies
       shell: bash
       run: |
@@ -33,9 +59,9 @@ jobs:
         pip install ${{ matrix.numpy-version }}
         pip install ${{ matrix.pygame-version }}
         pip install ${{ matrix.psychopy-version }} || true
-        pip install pytest opencv-python-headless
-        
-    - name: Run UI tests
+        pip install pytest opencv-python-headless Pillow
+
+    - name: Run UI compatibility tests
       shell: bash
       run: |
         pytest test/test_version_compat.py

@@ -81,10 +81,9 @@ class PreviewThread(threading.Thread):
                                                                            self._eye_rects, self._pupil_centers,
                                                                            self._glint_centers)
 
-            ctypes.memmove(self._preview_img_1.ctypes.data, img_1_ptr, self._preview_img_1.nbytes)
-            ctypes.memmove(self._preview_img_2.ctypes.data, img_2_ptr, self._preview_img_2.nbytes)
-
-            if result == ET_ReturnCode.ET_SUCCESS:
+            if result == ET_ReturnCode.ET_SUCCESS and img_1_ptr and img_2_ptr:
+                ctypes.memmove(self._preview_img_1.ctypes.data, img_1_ptr, self._preview_img_1.nbytes)
+                ctypes.memmove(self._preview_img_2.ctypes.data, img_2_ptr, self._preview_img_2.nbytes)
                 combined_image = self.process_images(self._preview_img_1, self._preview_img_2,
                                                      self._eye_rects, self._pupil_centers, self._glint_centers)
                 cv2.imwrite(os.path.join(self.save_dir, f"count_{count}{self.preview_format}"), combined_image)

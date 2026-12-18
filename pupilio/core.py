@@ -56,6 +56,14 @@ from .misc import ET_ReturnCode, CalibrationMode, CameraMode
 HARDWARE_RATES = [200, 400]
 logger = logging.getLogger(__name__)
 
+
+def _encode_native_path(path) -> bytes:
+    """Encode a filesystem path for the Windows ANSI C API (mbcs on Windows, utf-8 elsewhere)."""
+    path_str = os.fspath(path)
+    if platform.system().lower() == 'windows':
+        return path_str.encode('mbcs')
+    return path_str.encode('utf-8')
+
 class Pupilio:
     """Class for interacting with the eye tracker dynamic link library (DLL).
         A pythonic wrapper for Pupilio library."""
@@ -89,11 +97,14 @@ class Pupilio:
         else:
             logger.setLevel(logging.WARNING)
         self._sampling_lock = threading.Lock()
+        self._gaze_lock = threading.Lock()
         if platform.system().lower() == 'windows':
             _current_dir = os.path.abspath(os.path.dirname(__file__))
             _lib_dir = os.path.join(_current_dir, 'lib')
-            os.add_dll_directory(_lib_dir)
-            os.environ['PATH'] = os.environ['PATH'] + ';' + _lib_dir
+            self._dll_dir_handle = os.add_dll_directory(_lib_dir)
+            path_entries = os.environ.get('PATH', '').split(os.pathsep)
+            if _lib_dir not in path_entries:
+                os.environ['PATH'] = _lib_dir + os.pathsep + os.environ.get('PATH', '')
             if self.config.simulation_mode:
                 _dll_path = os.path.join(_lib_dir, 'DummyPupilioET.dll')
             else:
@@ -181,37 +192,25 @@ class Pupilio:
         if hasattr(self._et_native_lib, 'pupil_io_get_last_error'):
             self._et_native_lib.pupil_io_get_last_error.restype = ctypes.c_char_p
             self._et_native_lib.pupil_io_get_last_error.argtypes = []
+        if hasattr(self._et_native_lib, 'pupil_io_get_cali_param_size'):
+            self._et_native_lib.pupil_io_get_cali_param_size.restype = ctypes.c_int
+            self._et_native_lib.pupil_io_get_cali_param_size.argtypes = []
+        if hasattr(self._et_native_lib, 'pupil_io_get_cali_param'):
+            self._et_native_lib.pupil_io_get_cali_param.restype = ctypes.c_int
+            self._et_native_lib.pupil_io_get_cali_param.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+        if hasattr(self._et_native_lib, 'pupil_io_set_cali_param'):
+            self._et_native_lib.pupil_io_set_cali_param.restype = ctypes.c_int
+            self._et_native_lib.pupil_io_set_cali_param.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        if hasattr(self._et_native_lib, 'pupil_io_save_cali_param'):
+            self._et_native_lib.pupil_io_save_cali_param.restype = ctypes.c_int
+            self._et_native_lib.pupil_io_save_cali_param.argtypes = [ctypes.c_char_p]
+        if hasattr(self._et_native_lib, 'pupil_io_load_cali_param'):
+            self._et_native_lib.pupil_io_load_cali_param.restype = ctypes.c_int
+            self._et_native_lib.pupil_io_load_cali_param.argtypes = [ctypes.c_char_p]
+        self._cali_param_loaded = False
         version = self._et_native_lib.pupil_io_get_version()
         logger.info('Native Pupilio Version: %s', version.decode('gbk', errors='replace') if version else '<unknown>')
-        ret = self._et_native_lib.pupil_io_set_eye_mode(self.config.active_eye.value)
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_eye_mode returned code {ret}')
-        if not (isinstance(self.config.look_ahead, int) and 0 <= self.config.look_ahead <= 4):
-            raise ValueError('Parameter `look_ahead` must be between 0 and 4 and integer')
-        ret = self._et_native_lib.pupil_io_set_look_ahead(self.config.look_ahead)
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_look_ahead returned code {ret}')
-        ret = self._et_native_lib.pupil_io_set_kappa_filter(self.config.enable_kappa_verification)
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_kappa_filter returned code {ret}')
-        os.makedirs(self.config.log_directory, exist_ok=True)
-        ret = self._et_native_lib.pupil_io_set_log(self.config.enable_debug_logging, self.config.log_directory.encode('gbk'))
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_log returned code {ret}')
-        if self.config.cali_mode == CalibrationMode.TWO_POINTS:
-            self.calibration_points = np.zeros(2 * 2, dtype=np.float32)
-        elif self.config.cali_mode == CalibrationMode.FIVE_POINTS:
-            self.calibration_points = np.zeros(2 * 5, dtype=np.float32)
-        elif self.config.cali_mode == CalibrationMode.NINE_POINTS:
-            self.calibration_points = np.zeros(2 * 9, dtype=np.float32)
-        elif self.config.cali_mode == CalibrationMode.FOUR_POINTS:
-            self.calibration_points = np.zeros(2 * 4, dtype=np.float32)
-        else:
-            self.calibration_points = np.zeros(2 * 2, dtype=np.float32)
-        ret = self._et_native_lib.pupil_io_set_cali_mode(int(self.config.cali_mode), self.calibration_points)
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_cali_mode returned code {ret}')
-        self.calibration_points = np.reshape(self.calibration_points, (-1, 2))
+        self._apply_native_config()
         try:
             status = self._et_native_lib.pupil_io_init()
             if status != ET_ReturnCode.ET_SUCCESS.value:
@@ -219,12 +218,13 @@ class Pupilio:
             self._is_initialized = True
             self._camera_mode, self.left_roi, self.right_roi = self.get_camera_mode()
             logger.info(f'[PupilioET] Current camera mode: {self._camera_mode}')
+            supported_rates = self.query_support_sampling_rate()
             if self.config.sampling_rate == 0:
-                self.config.sampling_rate = HARDWARE_RATES[-1]
-                logger.info(f'[PupilioET] Auto-selected sampling rate: {self.config.sampling_rate} Hz')
-            elif self.config.sampling_rate not in HARDWARE_RATES:
-                fallback_rate = HARDWARE_RATES[-1]
-                logger.warning(f'[PupilioET] Warning: requested sampling rate {self.config.sampling_rate} Hz is not supported by this hardware. Falling back to {fallback_rate} Hz.')
+                self.config.sampling_rate = supported_rates[-1]
+                logger.info(f'[PupilioET] Auto-selected sampling rate: {self.config.sampling_rate} Hz (supported: {supported_rates})')
+            elif self.config.sampling_rate not in supported_rates:
+                fallback_rate = supported_rates[-1]
+                logger.warning(f'[PupilioET] Warning: requested sampling rate {self.config.sampling_rate} Hz is not supported by this hardware ({supported_rates}). Falling back to {fallback_rate} Hz.')
                 self.config.sampling_rate = fallback_rate
             while True:
                 try:
@@ -234,7 +234,10 @@ class Pupilio:
                         target_mode = CameraMode.CAMERA_MODE_SYNC_200
                     else:
                         raise RuntimeError(f'Unsupported sampling_rate: {self.config.sampling_rate}')
-                    if self._is_initialized and self._camera_mode == target_mode:
+                    if self._is_initialized and (
+                        self._camera_mode == target_mode
+                        or (target_mode == CameraMode.CAMERA_MODE_SYNC_400 and self._camera_mode == CameraMode.CAMERA_MODE_ASYNC_400)
+                    ):
                         logger.info(f'[PupilioET] Camera already in requested mode ({self.config.sampling_rate} Hz) — no switch needed')
                         break
                     logger.info(f'[PupilioET] Switching camera from mode {self._camera_mode} to mode {target_mode} ({self.config.sampling_rate} Hz)...')
@@ -245,6 +248,8 @@ class Pupilio:
                         self._is_initialized = False
                     if not self.set_camera_mode(target_mode):
                         raise RuntimeError(f'Failed to set camera mode to {self.config.sampling_rate} Hz (mode {target_mode})')
+                    # Re-apply pre-init settings after release() so nothing is silently lost
+                    self._apply_native_config()
                     status = self._et_native_lib.pupil_io_init()
                     if status != ET_ReturnCode.ET_SUCCESS.value:
                         raise RuntimeError(f'Pupilio re-init failed with code: {status}')
@@ -263,6 +268,7 @@ class Pupilio:
                         logger.warning(f'[PupilioET] 400 Hz initialization failed: {exc}. Falling back to 200 Hz.')
                         self.config.sampling_rate = 200
                         try:
+                            self._apply_native_config()
                             status = self._et_native_lib.pupil_io_init()
                             if status == ET_ReturnCode.ET_SUCCESS.value:
                                 self._is_initialized = True
@@ -295,8 +301,64 @@ class Pupilio:
         self.face_avatar_raw = cv2.imread(str(avatar_path), cv2.IMREAD_UNCHANGED)
         self._lsl_manager = None
         if getattr(self.config, 'enable_lsl', False):
-            from .lsl import LSLManager
-            self._lsl_manager = LSLManager(pupil_io=self, gaze_stream_name=self.config.lsl_gaze_stream_name, marker_stream_name=self.config.lsl_marker_stream_name, stream_mode=self.config.lsl_stream_mode)
+            try:
+                from .lsl import LSLManager
+                self._lsl_manager = LSLManager(pupil_io=self, gaze_stream_name=self.config.lsl_gaze_stream_name, marker_stream_name=self.config.lsl_marker_stream_name, stream_mode=self.config.lsl_stream_mode)
+            except Exception:
+                if self._is_initialized:
+                    try:
+                        self._et_native_lib.pupil_io_release()
+                    except Exception:
+                        logger.debug('[PupilioET] Failed to release tracker after LSL init error.', exc_info=True)
+                    self._is_initialized = False
+                raise
+
+    def _apply_native_config(self) -> None:
+        """Apply all pre-init configuration parameters to the native tracker."""
+        ret = self._et_native_lib.pupil_io_set_eye_mode(self.config.active_eye.value)
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            logger.warning(f'pupil_io_set_eye_mode returned code {ret}')
+        if isinstance(self.config.look_ahead, bool) or not (isinstance(self.config.look_ahead, int) and 0 <= self.config.look_ahead <= 4):
+            raise ValueError('Parameter `look_ahead` must be between 0 and 4 and integer')
+        ret = self._et_native_lib.pupil_io_set_look_ahead(self.config.look_ahead)
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            logger.warning(f'pupil_io_set_look_ahead returned code {ret}')
+        ret = self._et_native_lib.pupil_io_set_kappa_filter(self.config.enable_kappa_verification)
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            logger.warning(f'pupil_io_set_kappa_filter returned code {ret}')
+        os.makedirs(self.config.log_directory, exist_ok=True)
+        ret = self._et_native_lib.pupil_io_set_log(self.config.enable_debug_logging, _encode_native_path(self.config.log_directory))
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            logger.warning(f'pupil_io_set_log returned code {ret}')
+        if self.config.cali_mode == CalibrationMode.TWO_POINTS:
+            self.calibration_points = np.zeros(2 * 2, dtype=np.float32)
+        elif self.config.cali_mode == CalibrationMode.FIVE_POINTS:
+            self.calibration_points = np.zeros(2 * 5, dtype=np.float32)
+        elif self.config.cali_mode == CalibrationMode.NINE_POINTS:
+            self.calibration_points = np.zeros(2 * 9, dtype=np.float32)
+        elif self.config.cali_mode == CalibrationMode.FOUR_POINTS:
+            self.calibration_points = np.zeros(2 * 4, dtype=np.float32)
+        else:
+            self.calibration_points = np.zeros(2 * 2, dtype=np.float32)
+        ret = self._et_native_lib.pupil_io_set_cali_mode(int(self.config.cali_mode), self.calibration_points)
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            logger.warning(f'pupil_io_set_cali_mode returned code {ret}')
+        self.calibration_points = np.reshape(self.calibration_points, (-1, 2))
+        cali_param_path = getattr(self.config, 'cali_param_path', None)
+        if cali_param_path and os.path.isfile(cali_param_path) and hasattr(self._et_native_lib, 'pupil_io_load_cali_param'):
+            load_ret = self.load_cali_param(cali_param_path)
+            if load_ret == ET_ReturnCode.ET_SUCCESS.value:
+                self._cali_param_loaded = True
+                logger.info(f'[PupilioET] Loaded calibration parameters from {cali_param_path}')
+            else:
+                logger.warning(f'[PupilioET] Failed to load calibration parameters from {cali_param_path} (code {load_ret}); will use normal calibration')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._is_initialized:
+            self.release()
 
     def get_version(self) -> str:
         """
@@ -459,7 +521,6 @@ class Pupilio:
         """
         if not isinstance(session_name, str):
             raise TypeError(f'session_name must be str, got {type(session_name).__name__}.')
-        self._session_name = session_name
         reserved_names = {'CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9'}
         pattern = '^[a-zA-Z0-9_+\\-()]+$'
         available_session = bool(re.fullmatch(pattern, session_name) and session_name.upper() not in reserved_names)
@@ -467,13 +528,14 @@ class Pupilio:
             raise RuntimeError(f"""Session name '{session_name}' is invalid. Ensure it follows these rules:\n1. Only includes letters (A-Z, a-z), digits (0-9), underscores (_), hyphens (-), plus signs (+), and parentheses ().\n2. Does not include any of the following prohibited characters: < > : " / \\ | ? *.\n3. Does not match any of the following reserved names: {', '.join(reserved_names)}.""")
         current_time = datetime.now()
         formatted_current_time = current_time.strftime('%Y%m%d%H%M%S')
-        self._session_name += f'_{formatted_current_time}'
-        res = self._et_native_lib.pupil_io_create_session(self._session_name.encode('gbk'))
+        candidate_name = f'{session_name}_{formatted_current_time}'
+        res = self._et_native_lib.pupil_io_create_session(candidate_name.encode('ascii'))
         if res != ET_ReturnCode.ET_SUCCESS.value:
             raise RuntimeError(f'pupil_io_create_session failed with code {res}.')
+        self._session_name = candidate_name
         return res
 
-    def save_data(self, path: str) -> int:
+    def save_data(self, path) -> int:
         """
         Write the recorded samples to a CSV file.
 
@@ -483,15 +545,18 @@ class Pupilio:
             RuntimeError: If the parent directory is missing or not writable, or if the
                 native library fails to write the file.
         """
-        directory = os.path.dirname(path)
+        path_str = os.fspath(path)
+        directory = os.path.dirname(path_str)
         if directory and (not os.path.exists(directory)):
             raise RuntimeError('The directory of data file not exist.')
         if directory and (not os.access(directory, os.W_OK)):
             raise RuntimeError('The directory of data file is not writeable.')
-        if self._et_native_lib.pupil_io_save_data_to(path.encode('gbk')) == ET_ReturnCode.ET_SUCCESS.value:
+        res = self._et_native_lib.pupil_io_save_data_to(_encode_native_path(path_str))
+        if res == ET_ReturnCode.ET_SUCCESS.value:
             return ET_ReturnCode.ET_SUCCESS.value
-        else:
-            raise RuntimeError(f'Failed to save data at path: {path}.')
+        detail = self.get_last_error()
+        suffix = f' Detail: {detail}' if detail else ''
+        raise RuntimeError(f'Failed to save data at path: {path_str} (code {res}).{suffix}')
 
     def start_sampling(self) -> int:
         """
@@ -580,8 +645,9 @@ class Pupilio:
 
         ... (original docstring preserved) ...
         """
-        ret = self._et_native_lib.pupil_io_face_pos(self._face_pos)
-        return (ret, self._face_pos)
+        with self._gaze_lock:
+            ret = self._et_native_lib.pupil_io_face_pos(self._face_pos)
+            return (ret, self._face_pos.copy())
 
     def calibration(self, cali_point_id: int) -> int:
         """
@@ -596,18 +662,20 @@ class Pupilio:
     @deprecated('1.1.1', 'Please use function `estimate_gaze`')
     def estimation(self) -> Tuple[int, np.ndarray, int, int]:
         """Estimate the gaze state and position."""
-        timestamp = ctypes.c_longlong()
-        status = self._et_native_lib.pupil_io_est(self._pt, ctypes.byref(timestamp))
-        trigger = 0
-        return (status, self._pt, timestamp.value, trigger)
+        with self._gaze_lock:
+            timestamp = ctypes.c_longlong()
+            status = self._et_native_lib.pupil_io_est(self._pt, ctypes.byref(timestamp))
+            trigger = 0
+            return (status, self._pt.copy(), timestamp.value, trigger)
 
     @deprecated('1.4.0', 'Please use function `estimate_gaze`')
     def estimation_lr(self) -> Tuple[int, np.ndarray, np.ndarray, int, int]:
         """Estimate the gaze state and position for left and right eyes."""
-        timestamp = ctypes.c_longlong()
-        status = self._et_native_lib.pupil_io_est_lr(self._pt_l, self._pt_r, ctypes.byref(timestamp))
-        trigger = 0
-        return (status, self._pt_l, self._pt_r, timestamp.value, trigger)
+        with self._gaze_lock:
+            timestamp = ctypes.c_longlong()
+            status = self._et_native_lib.pupil_io_est_lr(self._pt_l, self._pt_r, ctypes.byref(timestamp))
+            trigger = 0
+            return (status, self._pt_l.copy(), self._pt_r.copy(), timestamp.value, trigger)
 
     def estimate_gaze(self) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray, int, int]:
         """
@@ -618,24 +686,26 @@ class Pupilio:
         Returns:
             tuple[int, np.ndarray, np.ndarray, np.ndarray, int, int]:
                 - int: Status code.
-                - np.ndarray: Left-eye sample, 14 floats.
-                - np.ndarray: Right-eye sample, 14 floats.
-                - np.ndarray: Fused binocular sample, 10 floats.
-                - int: Timestamp (ms).
+                - np.ndarray: Left-eye sample, 14 floats (snapshot copy).
+                - np.ndarray: Right-eye sample, 14 floats (snapshot copy).
+                - np.ndarray: Fused binocular sample, 10 floats (snapshot copy).
+                - int: Timestamp (ns).
                 - int: Trigger value (0).
         """
-        timestamp = ctypes.c_longlong()
-        status = self._et_native_lib.pupil_io_estimate_gaze(self._pt_l, self._pt_r, self._pt_bino, ctypes.byref(timestamp))
-        trigger = 0
-        return (status, self._pt_l, self._pt_r, self._pt_bino, timestamp.value, trigger)
+        with self._gaze_lock:
+            timestamp = ctypes.c_longlong()
+            status = self._et_native_lib.pupil_io_estimate_gaze(self._pt_l, self._pt_r, self._pt_bino, ctypes.byref(timestamp))
+            trigger = 0
+            return (status, self._pt_l.copy(), self._pt_r.copy(), self._pt_bino.copy(), timestamp.value, trigger)
 
     def estimate_gaze_full(self) -> Tuple[int, np.ndarray, int]:
         """
         Estimate full 38-channel gaze parameters for left eye, right eye, and binocular fusion.
         """
-        timestamp = ctypes.c_longlong()
-        status = self._et_native_lib.pupil_io_est_full(self._pt_full, ctypes.byref(timestamp))
-        return (status, self._pt_full, timestamp.value)
+        with self._gaze_lock:
+            timestamp = ctypes.c_longlong()
+            status = self._et_native_lib.pupil_io_est_full(self._pt_full, ctypes.byref(timestamp))
+            return (status, self._pt_full.copy(), timestamp.value)
 
     def release(self) -> int:
         """
@@ -656,7 +726,8 @@ class Pupilio:
                 self._lsl_manager.stop()
             except Exception:
                 logger.exception('LSL manager failed to stop during release.')
-            self._lsl_manager = None
+            if not self._lsl_manager.is_running:
+                self._lsl_manager = None
         res = self._et_native_lib.pupil_io_release()
         self._is_initialized = False
         return res
@@ -676,12 +747,15 @@ class Pupilio:
             raise TypeError('Trigger must be an integer (bool is not accepted).')
         if trigger < 1 or trigger > 65535:
             raise ValueError('Trigger must be between 1 and 65535')
-        if self._et_native_lib.pupil_io_send_trigger(trigger) == ET_ReturnCode.ET_SUCCESS.value:
+        ret = self._et_native_lib.pupil_io_send_trigger(trigger)
+        if ret == ET_ReturnCode.ET_SUCCESS.value:
             if self._lsl_manager:
                 self._lsl_manager.push_trigger(trigger)
             return ET_ReturnCode.ET_SUCCESS.value
-        else:
-            raise RuntimeError("Please don't call `set_trigger` function too frequently.")
+        detail = self.get_last_error()
+        if detail:
+            raise RuntimeError(f'pupil_io_send_trigger failed (code {ret}): {detail}')
+        raise RuntimeError(f"pupil_io_send_trigger failed (code {ret}). Ensure a session is active and triggers are not sent too frequently.")
 
     def send_lsl_marker(self, marker: str):
         """
@@ -721,7 +795,9 @@ class Pupilio:
                 self._lsl_manager.stop()
             except Exception:
                 logger.exception('LSL manager failed to stop.')
-            self._lsl_manager = None
+            if not self._lsl_manager.is_running:
+                self._lsl_manager = None
+                self.config.enable_lsl = False
 
     @property
     def camera_mode(self):
@@ -751,7 +827,8 @@ class Pupilio:
         left_gaze = np.zeros(3, dtype=np.float32)
         right_gaze = np.zeros(3, dtype=np.float32)
         bino_gaze = np.zeros(3, dtype=np.float32)
-        ret = self._et_native_lib.pupil_io_get_current_gaze(left_gaze, right_gaze, bino_gaze)
+        with self._gaze_lock:
+            ret = self._et_native_lib.pupil_io_get_current_gaze(left_gaze, right_gaze, bino_gaze)
         if ret != ET_ReturnCode.ET_SUCCESS.value:
             logger.warning(f'pupil_io_get_current_gaze returned code {ret}')
         return (left_gaze, right_gaze, bino_gaze)
@@ -801,22 +878,24 @@ class Pupilio:
             screen_type = 'psychopy'
         if screen_type == 'pygame':
             from .ui_backend import PyGameUIBackend
-            ui_backend = PyGameUIBackend(screen)
+            ui_backend = PyGameUIBackend(screen, config=self.config)
         else:
             from .ui_backend import PsychoPyUIBackend
             ui_backend = PsychoPyUIBackend(screen, config=self.config)
         from .cali_graphics import CalibrationUI
         ui = CalibrationUI(pupil_io=self, ui_backend=ui_backend)
-        if not hands_free:
-            ui.draw(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust)
-        else:
-            ui.draw_hands_free(validate=validate, bg_color=bg_color)
         try:
-            if self.get_sampling_status():
-                logger.info('[PupilioET] Calibration left sampling active; stopping it so start_sampling() can be called afterwards.')
-                self.stop_sampling()
-        except Exception as exc:
-            logger.warning(f'[PupilioET] Failed to stop leftover sampling: {exc}')
+            if not hands_free:
+                ui.draw(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust)
+            else:
+                ui.draw_hands_free(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust)
+        finally:
+            try:
+                if self.get_sampling_status():
+                    logger.info('[PupilioET] Calibration left sampling active; stopping it so start_sampling() can be called afterwards.')
+                    self.stop_sampling()
+            except Exception as exc:
+                logger.warning(f'[PupilioET] Failed to stop leftover sampling: {exc}')
 
     @deprecated('1.1.2')
     def subscribe_sample(self, subscriber_func: Callable, args=(), kwargs=None):
@@ -917,11 +996,12 @@ class Pupilio:
                 x2, y2 = (x1 + w, y1 + h)
                 if x1 < 0 or y1 < 0 or x2 > img_w or (y2 > img_h) or (x1 > x2) or (y1 > y2):
                     frame_colors[img_idx] = FRAME_WARNING
+                    patches.append(None)
                     continue
                 if w == 0 or h == 0:
-                    patch = img[0:96, 0:96]
+                    patch = img[0:min(96, img_h), 0:min(96, img_w)].copy()
                 else:
-                    patch = img[y1:y2, x1:x2]
+                    patch = img[y1:y2, x1:x2].copy()
                 pupil_x, pupil_y = pupil_center_list[img_idx][patch_idx]
                 glint_x, glint_y = glint_center_list[img_idx][patch_idx]
                 if not (x1 <= pupil_x < x2 and y1 <= pupil_y < y2):
@@ -940,9 +1020,7 @@ class Pupilio:
                     cv2.circle(patch, (pupil_x, pupil_y), 5, (0, 0, 255), -1)
                 if glint_x is not None and glint_y is not None:
                     cv2.circle(patch, (glint_x, glint_y), 3, (0, 255, 0), -1)
-                if w == 0 or h == 0:
-                    pass
-                else:
+                if w > 0 and h > 0:
                     cv2.rectangle(patch, (0, 0), (patch.shape[1] - 1, patch.shape[0] - 1), frame_colors[img_idx], 6)
                 patches.append(patch)
             eye_patches.append(patches)
@@ -952,10 +1030,14 @@ class Pupilio:
                 if canvas_idx >= len(eye_patches) or rect_idx >= len(eye_patches[canvas_idx]):
                     continue
                 patch = eye_patches[canvas_idx][rect_idx]
+                if patch is None or patch.size == 0:
+                    continue
                 patch_h, patch_w, _ = patch.shape
                 canvas_h, canvas_w, _ = canvas.shape
                 scale = min((canvas_w - 2 * margin) / patch_w, (canvas_h - 2 * margin) / patch_h)
                 new_w, new_h = (int(patch_w * scale), int(patch_h * scale))
+                if new_w <= 0 or new_h <= 0:
+                    continue
                 resized_patch = cv2.resize(patch, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
                 start_x = (canvas_w - new_w) // 2
                 start_y = (canvas_h - new_h) // 2
@@ -967,6 +1049,10 @@ class Pupilio:
             cv2.rectangle(eye1_canvas, (0, 0), (eye1_canvas.shape[1] - 1, eye1_canvas.shape[0] - 1), frame_colors[idx], 2)
             cv2.rectangle(eye2_canvas, (0, 0), (eye2_canvas.shape[1] - 1, eye2_canvas.shape[0] - 1), frame_colors[idx], 2)
             h, w = original_img.shape[:2]
+            if h > IMG_HEIGHT or w > IMG_WIDTH:
+                fit_scale = min(IMG_WIDTH / w, IMG_HEIGHT / h)
+                w, h = max(1, int(w * fit_scale)), max(1, int(h * fit_scale))
+                original_img = cv2.resize(original_img, (w, h), interpolation=cv2.INTER_LINEAR)
             start_y = (IMG_HEIGHT - h) // 2
             start_x = (IMG_WIDTH - w) // 2
             preview_imgs[idx, start_y:start_y + h, start_x:start_x + w, :] = original_img
@@ -989,7 +1075,7 @@ class Pupilio:
             np.ndarray: ``(2, 1280, 1280, 3)`` uint8 BGR array, index 0 left and 1 right,
             or None if the native call failed.
         """
-        if self._camera_mode == CameraMode.CAMERA_MODE_SYNC_200 or (self._camera_mode == CameraMode.CAMERA_MODE_SYNC_400 and self.config.sampling_rate == 200):
+        if self._camera_mode == CameraMode.CAMERA_MODE_SYNC_200:
             IMG_HEIGHT, IMG_WIDTH = (1024, 1280)
             preview_left_img = np.zeros((IMG_HEIGHT, IMG_WIDTH), dtype=np.uint8)
             preview_right_img = np.zeros((IMG_HEIGHT, IMG_WIDTH), dtype=np.uint8)
@@ -1001,12 +1087,16 @@ class Pupilio:
         glint_centers = np.zeros(4 * 2, dtype=np.float32)
         left_img_ptr = preview_left_img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
         right_img_ptr = preview_right_img.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte))
-        ret = self._et_native_lib.pupil_io_get_previewer(ctypes.pointer(left_img_ptr), ctypes.pointer(right_img_ptr), eye_rects, pupil_centers, glint_centers)
-        if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_get_previewer returned non-success code: {ret}')
-            return None
-        ctypes.memmove(preview_left_img.ctypes.data, left_img_ptr, preview_left_img.nbytes)
-        ctypes.memmove(preview_right_img.ctypes.data, right_img_ptr, preview_right_img.nbytes)
+        with self._gaze_lock:
+            ret = self._et_native_lib.pupil_io_get_previewer(ctypes.pointer(left_img_ptr), ctypes.pointer(right_img_ptr), eye_rects, pupil_centers, glint_centers)
+            if ret != ET_ReturnCode.ET_SUCCESS.value:
+                logger.warning(f'pupil_io_get_previewer returned non-success code: {ret}')
+                return None
+            if not left_img_ptr or not right_img_ptr:
+                logger.warning('pupil_io_get_previewer returned null image pointer')
+                return None
+            ctypes.memmove(preview_left_img.ctypes.data, left_img_ptr, preview_left_img.nbytes)
+            ctypes.memmove(preview_right_img.ctypes.data, right_img_ptr, preview_right_img.nbytes)
         preview_imgs = self._process_images(preview_left_img, preview_right_img, eye_rects, pupil_centers, glint_centers)
         return preview_imgs
 
@@ -1118,22 +1208,83 @@ class Pupilio:
         Returns:
             int: An ET_ReturnCode value; ET_SUCCESS on success.
         """
+        mode_int = int(mode)
+        if mode_int == CalibrationMode.NO_CALI:
+            expected_len = 2 * 2
+        elif mode_int in (CalibrationMode.TWO_POINTS, CalibrationMode.FOUR_POINTS,
+                          CalibrationMode.FIVE_POINTS, CalibrationMode.NINE_POINTS):
+            expected_len = 2 * mode_int
+        elif mode_int > 0:
+            expected_len = 2 * mode_int
+        else:
+            raise ValueError(f'Unsupported calibration mode: {mode}')
+
         if points is None:
-            if mode == CalibrationMode.TWO_POINTS:
-                points = np.zeros(2 * 2, dtype=np.float32)
-            elif mode == CalibrationMode.FIVE_POINTS:
-                points = np.zeros(2 * 5, dtype=np.float32)
-            elif mode == CalibrationMode.FOUR_POINTS:
-                points = np.zeros(2 * 4, dtype=np.float32)
-            else:
-                points = np.zeros(2 * 2, dtype=np.float32)
+            points = np.zeros(expected_len, dtype=np.float32)
         else:
             points = np.ascontiguousarray(points, dtype=np.float32).ravel()
-        ret = self._et_native_lib.pupil_io_set_cali_mode(mode, points)
+            if points.size < expected_len:
+                raise ValueError(
+                    f'Calibration points buffer too small for mode {mode_int}: '
+                    f'expected at least {expected_len} float32 elements, got {points.size}'
+                )
+        ret = self._et_native_lib.pupil_io_set_cali_mode(mode_int, points)
         if ret != ET_ReturnCode.ET_SUCCESS.value:
-            logger.warning(f'pupil_io_set_cali_mode({mode}) returned {ret}')
+            logger.warning(f'pupil_io_set_cali_mode({mode_int}) returned {ret}')
             return ret
         self.config.cali_mode = mode
-        self.calibration_points = np.reshape(points, (-1, 2))
-        logger.info(f'Calibration mode set to {mode} (no reinit).')
+        self.calibration_points = np.reshape(points[:expected_len], (-1, 2))
+        logger.info(f'Calibration mode set to {mode_int} (no reinit).')
+        return ret
+
+    def get_cali_param_size(self) -> int:
+        """Return the serialized calibration parameter byte size (DeepGaze 2.4.7+)."""
+        if not hasattr(self._et_native_lib, 'pupil_io_get_cali_param_size'):
+            raise RuntimeError('Native library does not support pupil_io_get_cali_param_size')
+        return int(self._et_native_lib.pupil_io_get_cali_param_size())
+
+    def get_cali_param(self) -> bytes:
+        """Export the current calibration parameter blob as bytes (DeepGaze 2.4.7+)."""
+        if not hasattr(self._et_native_lib, 'pupil_io_get_cali_param'):
+            raise RuntimeError('Native library does not support pupil_io_get_cali_param')
+        size = self.get_cali_param_size()
+        if size <= 0:
+            raise RuntimeError(f'Invalid calibration parameter size: {size}')
+        buf = (ctypes.c_ubyte * size)()
+        buf_size = ctypes.c_int(size)
+        ret = self._et_native_lib.pupil_io_get_cali_param(ctypes.byref(buf), ctypes.byref(buf_size))
+        if ret != ET_ReturnCode.ET_SUCCESS.value:
+            raise RuntimeError(f'pupil_io_get_cali_param failed with code {ret}')
+        return bytes(buf[:buf_size.value])
+
+    def set_cali_param(self, data: bytes) -> int:
+        """Load serialized calibration parameter bytes into the tracker (DeepGaze 2.4.7+)."""
+        if not hasattr(self._et_native_lib, 'pupil_io_set_cali_param'):
+            raise RuntimeError('Native library does not support pupil_io_set_cali_param')
+        if not isinstance(data, (bytes, bytearray, memoryview)) or len(data) == 0:
+            raise ValueError('data must be a non-empty bytes-like object')
+        raw = bytes(data)
+        buf = ctypes.create_string_buffer(raw, len(raw))
+        ret = int(self._et_native_lib.pupil_io_set_cali_param(ctypes.byref(buf), len(raw)))
+        if ret == ET_ReturnCode.ET_SUCCESS.value:
+            self._cali_param_loaded = True
+        return ret
+
+    def save_cali_param(self, file_path) -> int:
+        """Save current calibration parameters to a binary file (e.g. cali.bin)."""
+        if not hasattr(self._et_native_lib, 'pupil_io_save_cali_param'):
+            raise RuntimeError('Native library does not support pupil_io_save_cali_param')
+        if not file_path:
+            raise ValueError('file_path must be a non-empty path')
+        return int(self._et_native_lib.pupil_io_save_cali_param(_encode_native_path(file_path)))
+
+    def load_cali_param(self, file_path) -> int:
+        """Load calibration parameters from a binary file to skip recalibration."""
+        if not hasattr(self._et_native_lib, 'pupil_io_load_cali_param'):
+            raise RuntimeError('Native library does not support pupil_io_load_cali_param')
+        if not file_path:
+            raise ValueError('file_path must be a non-empty path')
+        ret = int(self._et_native_lib.pupil_io_load_cali_param(_encode_native_path(file_path)))
+        if ret == ET_ReturnCode.ET_SUCCESS.value:
+            self._cali_param_loaded = True
         return ret

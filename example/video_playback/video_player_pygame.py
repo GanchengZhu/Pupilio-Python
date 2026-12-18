@@ -114,7 +114,10 @@ class GazeCursor:
 
     def __init__(self, screen):
         self.screen = screen
-        self.font = pygame.font.SysFont("Arial", 48, bold=True)
+        try:
+            self.font = pygame.font.SysFont("Arial", 48, bold=True)
+        except Exception:
+            self.font = pygame.font.Font(None, 48)
         # Last known positions in screen pixels, or None until a valid
         # sample arrives for that eye.
         self.left_pos = None

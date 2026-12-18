@@ -35,6 +35,7 @@
 # Last updated: 2026/10/01 by Zhiguo Wang
 
 import os
+import warnings
 from pathlib import Path
 from .callback import CalibrationListener
 from .misc import CalibrationMode, ActiveEye
@@ -114,8 +115,8 @@ class DefaultConfig:
         # Get the absolute path of the current file's directory
         self._current_dir = os.path.abspath(os.path.dirname(__file__))
 
-        # default calibration instructions in Chinese
-        self._lang = "zh-CN"
+        # Default calibration instructions in English
+        self._lang = "en-US"
 
         # Filter hyperparameters
         self.look_ahead: int = 2  # Look-ahead steps for predicting target position
@@ -157,8 +158,14 @@ class DefaultConfig:
         # Calibration target animation frequency
         self.cali_target_animation_frequency = 3  # Frequency of the calibration target animation (in Hz)
 
-        # Calibration mode (0, 2, 5, or 9; 4 is deprecated -> 5), 0 = NO_CALI, skip calibration
+        # Calibration mode (0, 2, 5, or 9; 4 is deprecated -> 5), 0 = NO_CALI, skip calibration.
+        # Assigning cali_mode also populates all instruction_* and legend_* attributes
+        # for the default language (self._lang = "en-US").
         self.cali_mode = CalibrationMode.TWO_POINTS
+
+        # Optional path to a saved DeepGaze 2.4.7+ calibration parameter file (e.g. cali.bin)
+        # If set and the file exists, Pupilio will load it before init to skip recalibration.
+        self.cali_param_path = None
 
         # Verification of the kappa angle after calibration. Default is 1 (enabled).
         # When this value is 0, the verification of the kappa angle after calibration
@@ -174,45 +181,6 @@ class DefaultConfig:
         # debug parameters
         self.enable_debug_logging = 0
         self.log_directory = str(Path.home().absolute() / "Pupilio" / "native_log")
-
-        # instructions for face previewing during calibration
-        # Face previewing and head pose adjustment instructions
-        self.instruction_face_far = "Move further away"  # face is too close
-        self.instruction_face_near = "Move closer"  # face is too far
-        self.instruction_head_center = "Move your head to the center of the box"  # move head into the headbox
-
-        # Calibration entry instructions
-        # entering manual calibration
-        self.instruction_enter_calibration = (
-            "Two points will appear. Please look at them in sequence.\n"
-            "Press Enter / click the left mouse button (or touch the screen) to start calibration."
-        )
-        # hands-free calibration
-        self.instruction_hands_free_calibration = (
-            "After the countdown, several points will appear. Please look at them in sequence."
-        )
-
-        # Validation entry instructions
-        self.instruction_enter_validation = (
-            "Five points will appear. Please look at them.\n"
-            "Press Enter / click the left mouse button (or touch the screen) to start validation."
-        )
-
-        # Validation result legends
-        self.legend_target = "Target"  # Legend label for target points (legend_target)
-        self.legend_left_eye = "Left Eye Gaze"  # Legend label for left eye gaze (legend_left_eye)
-        self.legend_right_eye = "Right Eye Gaze"  # Legend label for right eye gaze (legend_right_eye)
-        self.instruction_calibration_over = (
-            "Press \"Enter\" / click on the left mouse to continue."
-        )  # Instruction for continuing after validation (legend_continue)
-        self.instruction_recalibration = (
-            "Press \"R\" / click on the right mouse button to recalibrate."
-        )  # Instruction for initiating recalibration (legend_recalibration)
-
-        # Shown when the tracker rejects a calibration, e.g. kappa angle verification failed
-        self.instruction_calibration_failed = (
-            "Calibration did not meet the accuracy requirement."
-        )
 
         # show preview? 0=no, 1=yes
         self.face_previewing = 1
@@ -269,8 +237,11 @@ class DefaultConfig:
 
         if isinstance(mode, CalibrationMode):
             if mode == CalibrationMode.FOUR_POINTS:
-                print("Warning: 4-point calibration is deprecated. "
-                      "Using 5-point calibration instead.")
+                warnings.warn(
+                    "4-point calibration is deprecated. Using 5-point calibration instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
                 self._cali_mode = CalibrationMode.FIVE_POINTS
             else:
                 self._cali_mode = mode
@@ -279,8 +250,11 @@ class DefaultConfig:
         elif mode == 2:
             self._cali_mode = CalibrationMode.TWO_POINTS
         elif mode == 4:
-            print("Warning: 4-point calibration is deprecated. "
-                  "Using 5-point calibration instead.")
+            warnings.warn(
+                "4-point calibration is deprecated. Using 5-point calibration instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             self._cali_mode = CalibrationMode.FIVE_POINTS
         elif mode == 5:
             self._cali_mode = CalibrationMode.FIVE_POINTS
@@ -383,19 +357,23 @@ class DefaultConfig:
         """
         # Resolve the handler first so an invalid lang doesn't leave _lang pointing
         # at a code we don't support.
-        if lang in ('zh-CN', 'zh-SG'):
+        if not isinstance(lang, str):
+            raise ValueError(f"Unsupported language: {lang!r}")
+
+        lang_lower = lang.lower()
+        if lang_lower in ('zh', 'zh-cn', 'zh-sg'):
             handler = self.simplified_chinese
-        elif lang in ('zh-HK', 'zh-TW', 'zh-MO'):
+        elif lang_lower in ('zh-hk', 'zh-tw', 'zh-mo'):
             handler = self.traditional_chinese
-        elif lang.startswith('en'):
+        elif lang_lower.startswith('en'):
             handler = self.english
-        elif lang.startswith('fr'):
+        elif lang_lower.startswith('fr'):
             handler = self.french
-        elif lang.startswith('es'):
+        elif lang_lower.startswith('es'):
             handler = self.spanish
-        elif lang.startswith('jp') or lang.startswith('ja'):
+        elif lang_lower.startswith('jp') or lang_lower.startswith('ja'):
             handler = self.japanese
-        elif lang.startswith('ko'):
+        elif lang_lower.startswith('ko'):
             handler = self.korean
         else:
             raise ValueError(f"Unsupported language: {lang}")

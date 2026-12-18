@@ -10,11 +10,13 @@ config = pupilio.DefaultConfig()
 config.look_ahead = 2
 config.cali_mode = pupilio.CalibrationMode.TWO_POINTS
 
-# Calibration modes, the following usage methods are all correct (cali_mode = 0, 2, 4, 5)
+# Calibration modes, the following usage methods are all correct (cali_mode = 0, 2, 5, 9; 4 is deprecated -> 5)
 # config.cali_mode = 0  # skip calibration
 # config.cali_mode = pupilio.CalibrationMode.NO_CALI
 # config.cali_mode = 5
 # config.cali_mode = pupilio.CalibrationMode.FIVE_POINTS
+# config.cali_mode = 9
+# config.cali_mode = pupilio.CalibrationMode.NINE_POINTS
 config.cali_mode = 5
 
 config.cali_target_img = "cute_duck.png"

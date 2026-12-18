@@ -32,6 +32,7 @@
 # This is a demo showing how to play video while recording gaze
 
 import pygame
+import math
 import os
 import json
 from pupilio import Pupilio
@@ -78,8 +79,8 @@ class VideoPlayer(object):
         _video.change_resolution(1080)
 
         # create a new session for each video, so the sample data is saved in separate .csvs for each video
-        _session_name = video_file.strip('.mp4')
-        _session_name=_session_name.replace('-','_')
+        _session_name = os.path.splitext(video_file)[0]
+        _session_name = _session_name.replace('-', '_')
         self.pupilio.create_session(session_name=_session_name)
 
         # start sampling when the video is about to play
@@ -98,8 +99,7 @@ class VideoPlayer(object):
             # get the newest gaze position
             left, right, bino = self.pupilio.get_current_gaze()
             status, gx, gy = bino
-            gx = int(gx)
-            gy = int(gy)
+            has_valid_gaze = (status == 1 and math.isfinite(gx) and math.isfinite(gy))
 
             # Display the frame in the Pygame window
             self._screen.fill((255, 255, 255))
@@ -107,8 +107,8 @@ class VideoPlayer(object):
                 # pygame.display.update()
 
                 # show the gaze cursor, if needed
-                if show_gaze:
-                    pygame.draw.circle(self._screen, (0, 255, 0), (gx, gy), 50, 5)  # cursor for the bino gaze
+                if show_gaze and has_valid_gaze:
+                    pygame.draw.circle(self._screen, (0, 255, 0), (int(gx), int(gy)), 50, 5)  # cursor for the bino gaze
                 pygame.display.flip()
             self.clock.tick(60)  # refresh the screen at 60 fps
 

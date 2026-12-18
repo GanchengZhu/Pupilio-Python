@@ -34,6 +34,7 @@
 # Author: Gancheng Zhu
 # Last updated: 10/28/2024 by ZW
 
+import math
 import os
 import sys
 from psychopy import core, visual, event
@@ -71,7 +72,7 @@ class VideoPlayer(object):
         """
 
         # create a new session for each video-, so the sample data is saved in separate .csvs for each video-
-        _session_name = video_file.strip('.mp4')
+        _session_name = os.path.splitext(video_file)[0]
         _session_name = _session_name.replace('-', '_')
         self.pi.create_session(session_name=_session_name)
 
@@ -92,8 +93,9 @@ class VideoPlayer(object):
             if show_gaze:
                 left, right, bino = self.pi.get_current_gaze()
                 status, gx, gy = bino
-                self.gaze_cursor.pos = self._to_psychopy_coords((gx, gy))
-                self.gaze_cursor.draw()
+                if status == 1 and math.isfinite(gx) and math.isfinite(gy):
+                    self.gaze_cursor.pos = self._to_psychopy_coords((gx, gy))
+                    self.gaze_cursor.draw()
             self._win.flip()
 
             # hand key presses, if ESCAPE pressed, terminate the task

@@ -77,12 +77,16 @@ class FramePacer:
 def checked_return(name, value):
     if value != 0:
         raise RuntimeError(f'{name} returned {value!r}; success requires code 0')
-'Physical client coordinates; no desktop-wide setting or display mode changes.'
 import ctypes
-from ctypes import wintypes as w
+import sys
+if sys.platform == 'win32':
+    from ctypes import wintypes as w
 
-class MONITORINFO(ctypes.Structure):
-    _fields_ = [('cbSize', w.DWORD), ('rcMonitor', w.RECT), ('rcWork', w.RECT), ('dwFlags', w.DWORD)]
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [('cbSize', w.DWORD), ('rcMonitor', w.RECT), ('rcWork', w.RECT), ('dwFlags', w.DWORD)]
+else:
+    w = None
+    MONITORINFO = None
 
 class Desktop:
 

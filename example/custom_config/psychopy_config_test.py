@@ -65,13 +65,15 @@ config.active_eye = 0
 # 0 = use real hardware, 1 = simulate with mouse (useful for testing without hardware).
 config.simulation_mode = 0
 
-# Calibration modes (valid values: 0, 2, 4, 5).
+# Calibration modes (valid values: 0, 2, 5, 9; 4 is deprecated -> 5).
 # config.cali_mode = 0                        # skip calibration
 # config.cali_mode = CalibrationMode.NO_CALI  # skip calibration
 # config.cali_mode = 2                        # two-point
 # config.cali_mode = CalibrationMode.TWO_POINTS
 # config.cali_mode = 5                        # five-point
 # config.cali_mode = CalibrationMode.FIVE_POINTS
+# config.cali_mode = 9                        # nine-point
+# config.cali_mode = CalibrationMode.NINE_POINTS
 config.cali_mode = 5
 
 # Show face preview during calibration (1 = enable, 0 = disable).

@@ -39,11 +39,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import threading
 import time
 from typing import Any, List, Optional, Tuple, TYPE_CHECKING
 import numpy as np
+
+from .misc import ET_ReturnCode
 
 if TYPE_CHECKING:
     from .core import Pupilio
@@ -140,11 +143,25 @@ def check_pylsl_available():
 
 class ClockSync:
     """
-    Clock synchronizer between hardware camera exposure timestamps (in ms)
+    Clock synchronizer between hardware camera exposure timestamps (default: nanoseconds)
     and pylsl.local_clock() (in seconds).
     """
 
-    def __init__(self):
+    _UNIT_SCALES = {
+        "ns": 1e9,
+        "us": 1e6,
+        "ms": 1e3,
+        "s": 1.0,
+    }
+
+    def __init__(self, timestamp_unit: str = "ns"):
+        if timestamp_unit not in self._UNIT_SCALES:
+            raise ValueError(
+                f"Invalid timestamp_unit '{timestamp_unit}'. "
+                f"Expected one of {tuple(self._UNIT_SCALES)}."
+            )
+        self.timestamp_unit = timestamp_unit
+        self._scale: float = self._UNIT_SCALES[timestamp_unit]
         self._offset: Optional[float] = None
         self._last_lsl_time: float = 0.0
 
@@ -152,22 +169,26 @@ class ClockSync:
         self._offset = None
         self._last_lsl_time = 0.0
 
-    def get_lsl_time(self, hw_timestamp_ms: int, current_local_clock: float) -> float:
+    def get_lsl_time(self, hw_timestamp: int, current_local_clock: float) -> float:
         """
         Convert hardware timestamp to an aligned LSL timestamp.
 
         Args:
-            hw_timestamp_ms (int): Hardware exposure timestamp in milliseconds.
+            hw_timestamp (int): Hardware exposure timestamp (in ``timestamp_unit``,
+                default nanoseconds as returned by PupilioET / DeepGazeET).
             current_local_clock (float): Result of pylsl.local_clock().
 
         Returns:
             float: Synchronized LSL timestamp in seconds.
         """
-        if hw_timestamp_ms <= 0:
-            # Fallback to local clock when hardware timestamp is not available
-            return current_local_clock
+        if hw_timestamp <= 0:
+            # Fallback to local clock when hardware timestamp is not available,
+            # preserving monotonicity against previously emitted timestamps.
+            fallback_time = max(current_local_clock, self._last_lsl_time)
+            self._last_lsl_time = fallback_time
+            return fallback_time
 
-        hw_seconds = hw_timestamp_ms / 1000.0
+        hw_seconds = hw_timestamp / self._scale
         if self._offset is None:
             self._offset = current_local_clock - hw_seconds
 
@@ -216,8 +237,12 @@ class LSLWorkerThread(threading.Thread):
                 # Estimate gaze from Pupilio
                 status, pt_l, pt_r, pt_bino, timestamp, _ = pupil_io.estimate_gaze()
 
-                # Only push if this is a new frame or timestamp is valid
-                if timestamp != last_timestamp or timestamp <= 0:
+                # Only push valid, deduplicated frames with positive hardware timestamps
+                if (
+                    status == ET_ReturnCode.ET_SUCCESS.value
+                    and timestamp > 0
+                    and timestamp != last_timestamp
+                ):
                     last_timestamp = timestamp
 
                     now_clock = pylsl.local_clock()
@@ -307,7 +332,7 @@ class LSLManager:
         self.worker_thread: Optional[LSLWorkerThread] = None
 
         self._trigger_lock = threading.Lock()
-        self._active_trigger: int = 0
+        self._trigger_queue: deque = deque()
 
         # Serializes start()/stop() so concurrent callers can't both spawn
         # (or both tear down) the worker thread.
@@ -424,13 +449,13 @@ class LSLManager:
         """
         Record a trigger integer code.
         The trigger code will be broadcast to the discrete Marker stream immediately
-        and injected into the continuous gaze stream's trigger channel on the next sample.
+        and queued into the continuous gaze stream's trigger channel in FIFO order.
 
         Args:
             trigger_code (int): Trigger integer code (1-65535).
         """
         with self._trigger_lock:
-            self._active_trigger = trigger_code
+            self._trigger_queue.append(trigger_code)
 
         # Also push immediately to the discrete marker stream
         if self.marker_outlet is not None:
@@ -450,16 +475,16 @@ class LSLManager:
 
     def consume_active_trigger(self) -> int:
         """
-        Retrieve and consume the active trigger code for the current sample frame.
-        Once read, resets to 0 (pulse behavior).
+        Retrieve and consume the next queued trigger code for the current sample frame.
+        Once read, removes it from the queue (pulse behavior, FIFO).
 
         Returns:
-            int: The active trigger code, or 0 if none.
+            int: The next queued trigger code, or 0 if none.
         """
         with self._trigger_lock:
-            val = self._active_trigger
-            self._active_trigger = 0
-            return val
+            if self._trigger_queue:
+                return self._trigger_queue.popleft()
+            return 0
 
     def __enter__(self):
         self.start()

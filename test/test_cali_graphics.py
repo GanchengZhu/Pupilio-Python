@@ -85,8 +85,14 @@ class FakeUIBackend(UIBackend):
 
 
 @pytest.fixture
-def make_ui(pupil_io):
+def make_ui(pupil_io, monkeypatch):
+    import pupilio.cali_graphics as cali_graphics
     from pupilio.cali_graphics import CalibrationUI
+
+    # Disable the wall-clock input grace period in deterministic fake-frame
+    # tests so scripted actions execute immediately; the grace window itself
+    # is tested separately in TestInputBuffering.
+    monkeypatch.setattr(cali_graphics, "INPUT_GRACE_SECONDS", 0.0)
 
     created = []
 
@@ -138,26 +144,35 @@ class TestInitialisation:
 
 
 class TestPhaseTransitions:
-    def test_quit_during_head_adjustment_skips_to_the_prompt(self, make_ui):
-        # The first 'quit' during head adjustment is treated as "skip this
-        # phase", not "abort" — the routine advances to the calibration prompt
-        # and keeps running until something else exits it.
-        ui, backend = make_ui(actions=["quit", "quit"])
+    def test_quit_during_head_adjustment_triggers_no_cali_fallback(self, make_ui, pupil_io):
+        # Pressing quit/ESC while a real calibration mode is active exits the
+        # head-adjustment phase, switches to NO_CALI (mode 0) via
+        # set_calibration_mode(0), and finishes calibration with default params.
+        ui, backend = make_ui(actions=["quit"], max_frames=20)
+        original_mode = pupil_io.config.cali_mode
+        try:
+            ui.draw(validate=False)
 
-        ui.draw(validate=False)
+            assert ui._exit is True
+            assert ui._cali_mode == 0
+            assert ui._phase_adjust_position is False
+        finally:
+            pupil_io.set_calibration_mode(original_mode)
 
-        assert ui._exit is True
+    def test_quit_in_no_cali_mode_exits_immediately(self, make_ui, pupil_io):
+        # When already in NO_CALI mode (0), pressing quit exits immediately
+        # without attempting another fallback recursion.
+        original_mode = pupil_io.config.cali_mode
+        pupil_io.set_calibration_mode(0)
+        try:
+            ui, backend = make_ui(actions=["quit"], max_frames=10)
+            ui.draw(validate=False)
 
-    def test_first_quit_does_not_abort_while_in_head_adjustment(self, make_ui):
-        # Guards the "first quit skips head adjustment" behaviour explicitly.
-        # A single quit only advances the phase; the loop then hits max_frames
-        # and the backend's own 'quit' ends the run.
-        ui, backend = make_ui(actions=["quit"], max_frames=5)
-
-        ui.draw(validate=False)
-
-        assert backend.capped is True
-        assert ui._phase_adjust_position is False
+            assert ui._exit is True
+            assert backend.capped is False
+            assert backend.frames == 1
+        finally:
+            pupil_io.set_calibration_mode(original_mode)
 
     def test_continue_advances_from_adjustment_to_the_prompt(self, make_ui):
         ui, backend = make_ui(actions=["continue", "quit"])
@@ -235,12 +250,19 @@ class TestHandsFree:
         assert ui._hands_free is False
 
     def test_good_head_position_advances_once_the_countdown_expires(self, make_ui, pupil_io):
-        # A well-positioned face plus an elapsed countdown is what lets a
-        # hands-free participant progress without touching an input device.
+        # A well-positioned face plus an elapsed countdown (and finished audio
+        # cue) is what lets a hands-free participant progress without touching
+        # an input device.
+        from pupilio.misc import CameraMode
+
         ui, _ = make_ui()
         ui._hands_free = True
         ui._hands_free_adjust_head_wait_time = 0
-        pupil_io.face_position = lambda: (0, np.array([172.08, 110.0, -500.0], dtype=np.float32))
+        ui._sound_pos = None
+        optimal_y = 80.0 if pupil_io.camera_mode == CameraMode.CAMERA_MODE_SYNC_200 else (
+            110.0 if pupil_io.config.sampling_rate == 200 else 130.0
+        )
+        pupil_io.face_position = lambda: (0, np.array([172.08, optimal_y, -500.0], dtype=np.float32))
 
         ui._draw_adjust_position()
 
@@ -282,7 +304,8 @@ class TestHandsFree:
 
 class TestRendering:
     def test_head_adjustment_draws_the_boundary_and_target_zone(self, make_ui):
-        ui, backend = make_ui(actions=["quit"])
+        # Frame 1 (None) renders the head-adjustment screen; frame 2 quits.
+        ui, backend = make_ui(actions=[None, "quit"])
 
         ui.draw(validate=False)
 
@@ -291,7 +314,7 @@ class TestRendering:
 
     def test_head_adjustment_handles_nan_face_position(self, make_ui, pupil_io):
         pupil_io.face_position = lambda: (0, np.array([np.nan, np.nan, np.nan], dtype=np.float32))
-        ui, backend = make_ui(actions=["quit"])
+        ui, backend = make_ui(actions=[None, "quit"])
 
         ui.draw(validate=False)
 
@@ -309,7 +332,7 @@ class TestRendering:
         fake_right = np.zeros((1, 1, 3), dtype=np.uint8)
         pupil_io.get_preview_images = lambda: (fake_left, fake_right)
         pupil_io.config.face_previewing = 1
-        ui, backend = make_ui(actions=["quit"])
+        ui, backend = make_ui(actions=[None, "quit"])
 
         ui.draw(validate=False)
 
@@ -381,6 +404,24 @@ class TestInputBuffering:
         # exact count is implementation-defined but must be at least two.
         assert backend.names().count("clear_events") >= 2
 
+    def test_input_grace_window_discards_immediate_continue(self, pupil_io, monkeypatch):
+        import pupilio.cali_graphics as cali_graphics
+        from pupilio.cali_graphics import CalibrationUI
+
+        # With a non-zero grace window, an immediate 'continue' on frame 1 is
+        # discarded so a held key cannot skip past the initial screen.
+        monkeypatch.setattr(cali_graphics, "INPUT_GRACE_SECONDS", 5.0)
+        backend = FakeUIBackend(actions=["continue", "quit"], max_frames=10)
+        ui = CalibrationUI(pupil_io=pupil_io, ui_backend=backend)
+        original_mode = pupil_io.config.cali_mode
+        try:
+            ui.draw(validate=False)
+            # The calibration prompt was never drawn because 'continue' was
+            # swallowed during the grace window and 'quit' triggered fallback.
+            assert pupil_io.config.instruction_enter_calibration not in backend.texts()
+        finally:
+            pupil_io.set_calibration_mode(original_mode)
+
 
 class TestCalibrationFailure:
     """
@@ -397,10 +438,20 @@ class TestCalibrationFailure:
     def test_failure_shows_the_retry_prompt(self, failing_ui, pupil_io):
         pupil_io.config.enable_kappa_verification = 1
         ui, backend = failing_ui
+        entered_failed_phase = False
+        orig_after_draw = backend.after_draw
+
+        def _track_after_draw():
+            nonlocal entered_failed_phase
+            if ui._phase_calibration_failed:
+                entered_failed_phase = True
+            orig_after_draw()
+
+        backend.after_draw = _track_after_draw
 
         ui.draw(validate=False)
 
-        assert ui._phase_calibration_failed is True
+        assert entered_failed_phase is True
         assert any(
             pupil_io.config.instruction_calibration_failed in text for text in backend.texts()
         )

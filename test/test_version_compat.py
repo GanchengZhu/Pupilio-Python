@@ -126,13 +126,15 @@ class TestPygameExample(_ExampleTestBase):
         from auto_cali_graphics import AutoCalibrationUI
 
         # Signature MUST match Pupilio.calibration_draw's real parameter order:
-        #     (self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False)
+        #     (self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False)
         # so positional calls from the example bind the same way they would in production.
         def mock_calibration_draw(self_obj, screen=None, validate=False,
-                                  bg_color=(255, 255, 255), hands_free=False):
-            ui_backend = PyGameUIBackend(screen)
+                                  bg_color=(255, 255, 255), hands_free=False,
+                                  skip_pos_adjust=False):
+            ui_backend = PyGameUIBackend(screen, config=self_obj.config)
             cali_ui = AutoCalibrationUI(self_obj, ui_backend)
-            cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free)
+            cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free,
+                         skip_pos_adjust=skip_pos_adjust)
 
         orig_init = Pupilio.__init__
         def mock_init(self_obj, config=None):
@@ -177,10 +179,12 @@ class TestPsychoPyExample(_ExampleTestBase):
 
         # Same signature contract as the Pygame mock above.
         def mock_calibration_draw(self_obj, screen=None, validate=False,
-                                  bg_color=(255, 255, 255), hands_free=False):
-            ui_backend = PsychoPyUIBackend(screen)
+                                  bg_color=(255, 255, 255), hands_free=False,
+                                  skip_pos_adjust=False):
+            ui_backend = PsychoPyUIBackend(screen, config=self_obj.config)
             cali_ui = AutoCalibrationUI(self_obj, ui_backend)
-            cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free)
+            cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free,
+                         skip_pos_adjust=skip_pos_adjust)
 
         orig_init = Pupilio.__init__
         def mock_init(self_obj, config=None):
@@ -190,8 +194,12 @@ class TestPsychoPyExample(_ExampleTestBase):
             config.simulation_mode = True
             orig_init(self_obj, config)
 
-        def mock_getKeys(*args, **kwargs):
-            return ['return']
+        def mock_getKeys(keyList=None, *args, **kwargs):
+            # Respect keyList so checks like getKeys(keyList=['f10']) do not
+            # falsely see 'return' as an F10 emergency abort.
+            if keyList is None or 'return' in keyList:
+                return ['return']
+            return []
 
         with patch.object(Pupilio, '__init__', mock_init), \
              patch.object(Pupilio, 'calibration_draw', mock_calibration_draw), \

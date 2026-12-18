@@ -69,7 +69,10 @@ pupil_io.start_sampling()
 # ---- Recording data for 5 seconds ----
 # Display a message on screen
 msg = 'Recording... Script will terminate in 5 seconds.'
-font = pygame.font.SysFont('Arial', 32)
+try:
+    font = pygame.font.SysFont('Arial', 32)
+except Exception:
+    font = pygame.font.Font(None, 32)
 _w, _h = font.size(msg)
 txt = font.render(msg, True, (255, 255, 255))
 win.fill((128, 128, 128))

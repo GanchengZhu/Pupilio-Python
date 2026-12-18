@@ -63,20 +63,20 @@ config.active_eye = 0
 # (4 flanking samples total).
 config.look_ahead = 2
 
-# Calibration modes (valid values: 0, 2, 4, 5).
+# Calibration modes (valid values: 0, 2, 5, 9; 4 is deprecated -> 5).
 # Both integer values and enum constants are supported:
 # config.cali_mode = 0                        # skip calibration
 # config.cali_mode = CalibrationMode.NO_CALI  # skip calibration
 # config.cali_mode = 2                        # two-point
 # config.cali_mode = CalibrationMode.TWO_POINTS
-# config.cali_mode = 4                        # four-point
-# config.cali_mode = CalibrationMode.FOUR_POINTS
 # config.cali_mode = 5                        # five-point
 # config.cali_mode = CalibrationMode.FIVE_POINTS
+# config.cali_mode = 9                        # nine-point
+# config.cali_mode = CalibrationMode.NINE_POINTS
 config.cali_mode = CalibrationMode.TWO_POINTS
 
 # Kappa verification during calibration.
-# Enable this when working with strabismus patients: their kappa angle is
+# Disable this (set to 0) when working with strabismus patients: their kappa angle is
 # typically outside the normal range, so forcing the tracker to check
 # whether the estimated kappa is within the typical range can cause
 # calibration to fail.
@@ -129,7 +129,10 @@ pupil_io.start_sampling()
 
 # Display a message on screen and record data for 5 seconds.
 msg = 'Recording... Script will terminate in 5 seconds.'
-font = pygame.font.SysFont('Arial', 32)
+try:
+    font = pygame.font.SysFont('Arial', 32)
+except Exception:
+    font = pygame.font.Font(None, 32)
 _w, _h = font.size(msg)
 txt = font.render(msg, True, (0, 0, 0))
 win.fill((128, 128, 128))
