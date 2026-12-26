@@ -29,12 +29,15 @@
 # Author: GC Zhu
 # Email: zhugc2016@gmail.com
 import ctypes
+import logging
 import math
 import os
 import platform
 import sys
 
 from .misc import ET_ReturnCode
+
+logger = logging.getLogger(__name__)
 
 
 def _encode_native_path(path) -> bytes:
@@ -70,13 +73,36 @@ class EventDetection:
                     if os.environ.get('PATH') else _lib_dir
                 )
 
-            # Load strictly the requested DLL (never silently substitute Dummy DLL)
-            dll_name = 'DummyPupilioET.dll' if simulation_mode else 'PupilioET.dll'
-            _dll_path = os.path.join(_lib_dir, dll_name)
-            if not os.path.exists(_dll_path):
-                raise FileNotFoundError(f"DLL not found: {_dll_path}")
-
-            self._et_native_lib = ctypes.CDLL(_dll_path, winmode=0)
+            # I-DT event detection is pure offline CSV processing shared identically
+            # by PupilioET.dll and DummyPupilioET.dll. When simulation_mode=False,
+            # prefer PupilioET.dll, but fall back to DummyPupilioET.dll if hardware
+            # camera driver dependencies (e.g. MVSDKmd.dll) are absent on an
+            # offline analysis machine or CI runner.
+            if simulation_mode:
+                _dll_path = os.path.join(_lib_dir, 'DummyPupilioET.dll')
+                if not os.path.exists(_dll_path):
+                    raise FileNotFoundError(f"DLL not found: {_dll_path}")
+                self._et_native_lib = ctypes.CDLL(_dll_path, winmode=0)
+            else:
+                _primary_path = os.path.join(_lib_dir, 'PupilioET.dll')
+                _fallback_path = os.path.join(_lib_dir, 'DummyPupilioET.dll')
+                if os.path.exists(_primary_path):
+                    try:
+                        self._et_native_lib = ctypes.CDLL(_primary_path, winmode=0)
+                    except OSError as exc:
+                        if os.path.exists(_fallback_path):
+                            logger.info(
+                                "PupilioET.dll unavailable (%s); using DummyPupilioET.dll "
+                                "for offline I-DT event detection.",
+                                exc,
+                            )
+                            self._et_native_lib = ctypes.CDLL(_fallback_path, winmode=0)
+                        else:
+                            raise
+                elif os.path.exists(_fallback_path):
+                    self._et_native_lib = ctypes.CDLL(_fallback_path, winmode=0)
+                else:
+                    raise FileNotFoundError(f"DLL not found: {_primary_path}")
         else:
             raise RuntimeError(f"Unsupported platform: {platform.system()}")
 

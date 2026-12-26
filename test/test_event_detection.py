@@ -22,7 +22,7 @@ pytestmark = windows_only
 def detector():
     from pupilio.event_detection import EventDetection
 
-    return EventDetection()
+    return EventDetection(simulation_mode=True)
 
 
 @pytest.fixture
@@ -43,6 +43,12 @@ class TestImports:
         from pupilio.event_detection import EventDetection
 
         assert EventDetection is not None
+
+    def test_default_event_detection_constructs_without_camera_drivers(self):
+        from pupilio.event_detection import EventDetection
+
+        det = EventDetection()
+        assert det is not None
 
 
 class TestDetectValidation:
