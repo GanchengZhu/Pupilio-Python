@@ -7,8 +7,12 @@
 
 import time
 
-import pylsl
 import pytest
+
+try:
+    import pylsl
+except ImportError:
+    pylsl = None
 
 from pupilio import Pupilio, DefaultConfig, ET_ReturnCode
 from pupilio.lsl import (
@@ -16,6 +20,11 @@ from pupilio.lsl import (
     FULL_GAZE_CHANNELS,
     ClockSync,
     LSLManager,
+)
+
+requires_pylsl = pytest.mark.skipif(
+    pylsl is None,
+    reason="optional dependency 'pylsl' is not installed",
 )
 
 
@@ -89,6 +98,7 @@ class TestLSLStreamingSimulation:
         with pytest.raises(ValueError, match="Invalid lsl_stream_mode"):
             config.lsl_stream_mode = "invalid_mode"
 
+    @requires_pylsl
     def test_lsl_standard_stream_reception(self):
         # Unique stream names to prevent conflict with other tests/devices on network
         gaze_name = f"Test_Pupilio_Gaze_Std_{int(time.time())}"
@@ -151,6 +161,7 @@ class TestLSLStreamingSimulation:
             pupil_io.stop_sampling()
             pupil_io.release()
 
+    @requires_pylsl
     def test_lsl_full_stream_reception(self):
         gaze_name = f"Test_Pupilio_Gaze_Full_{int(time.time())}"
         marker_name = f"Test_Pupilio_Markers_Full_{int(time.time())}"
@@ -247,6 +258,7 @@ class TestSamplingIdempotency:
         assert pupil_io.stop_sampling() == ET_ReturnCode.ET_SUCCESS
 
 
+@requires_pylsl
 class TestLSLManagerLifecycle:
     """
     Pins the thread-safe start/stop contract of ``LSLManager``.
