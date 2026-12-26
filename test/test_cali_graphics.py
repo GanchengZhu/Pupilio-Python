@@ -545,3 +545,269 @@ class TestValidationScoring:
 
         assert 0 in ui._calibration_drawing_list
         assert ui._validation_left_sample_store[0] == []
+
+
+class TestManualCalibration:
+    def test_manual_mode_waits_for_continue_before_sampling(self, make_ui, pupil_io):
+        called_while_manual = []
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            called_while_manual.append(pid)
+            return ET_ReturnCode.ET_CALI_CONTINUE.value
+
+        pupil_io.calibration = fake_cali
+
+        # Enter prompt -> enter calibration -> idle for several frames -> quit (triggers no-cali fallback)
+        ui, backend = make_ui(actions=["continue", "continue", None, None, None, "quit"], max_frames=20)
+        original_mode = pupil_io.config.cali_mode
+        try:
+            ui.draw(validate=False, manual=True)
+            assert called_while_manual == []
+            assert "draw_image" in backend.names()
+        finally:
+            pupil_io.set_calibration_mode(original_mode)
+
+    def test_manual_mode_completes_points_with_continue_per_point(self, make_ui, pupil_io):
+        counts = {}
+        completed = set()
+        n_pts = len(pupil_io.calibration_points)
+
+        def fake_cali(pid):
+            if pid in completed:
+                return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            counts[pid] = counts.get(pid, 0) + 1
+            if counts[pid] < 2:
+                return ET_ReturnCode.ET_CALI_CONTINUE.value
+            completed.add(pid)
+            return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+
+        pupil_io.calibration = fake_cali
+        # Frame 1: continue (head -> prompt)
+        # Frame 2: continue (prompt -> cali pt 0, waiting)
+        # Frame 3: continue (start pt 0, sample 1 -> CONTINUE)
+        # Frame 4: None (pt 0, sample 2 -> NEXT_POINT, move to pt 1 waiting)
+        # Frame 5: None (pt 1 waiting, must not sample)
+        # Frame 6: continue (start pt 1, sample 1 -> CONTINUE)
+        # Frame 7: None (pt 1, sample 2 -> SUCCESS, exit)
+        ui, backend = make_ui(
+            actions=["continue", "continue", "continue", None, None, "continue", None],
+            max_frames=20,
+        )
+        ui.draw(validate=False, manual=True)
+
+        assert ui._exit is True
+        assert backend.capped is False
+        assert completed == set(range(n_pts))
+
+    def test_manual_mode_backspace_cancels_sampling_and_steps_back(self, make_ui, pupil_io):
+        from pupilio.callback import CalibrationListener
+
+        class RecordingListener(CalibrationListener):
+            def __init__(self):
+                super().__init__()
+                self.seen = []
+
+            def on_calibration_target_onset(self, point_index):
+                self.seen.append(point_index)
+
+        completed = set()
+        sampled = []
+        n_pts = len(pupil_io.calibration_points)
+
+        def fake_cali(pid):
+            sampled.append(pid)
+            if pid in completed:
+                return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            if pid == 0:
+                completed.add(0)
+                return ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            if sampled.count(1) < 2:
+                return ET_ReturnCode.ET_CALI_CONTINUE.value
+            completed.add(1)
+            return ET_ReturnCode.ET_SUCCESS.value
+
+        listener = RecordingListener()
+        orig_listener = pupil_io.config.calibration_listener
+        pupil_io.config.calibration_listener = listener
+        pupil_io.calibration = fake_cali
+        try:
+            # 1: continue (head -> prompt)
+            # 2: continue (prompt -> pt 0 waiting; onset 0)
+            # 3: previous at pt 0 waiting (stays at 0)
+            # 4: continue (pt 0 completes immediately -> moves to pt 1 waiting; onset 1)
+            # 5: continue (pt 1 starts sampling -> 1st sample CONTINUE)
+            # 6: previous (cancels active sampling on pt 1, stays on pt 1 waiting)
+            # 7: None (still waiting on pt 1, no sample)
+            # 8: previous (steps back from pt 1 to pt 0 waiting; onset 0)
+            # 9: continue (pt 0 already completed -> returns NEXT_POINT -> skips to pt 1 waiting; onset 1)
+            # 10: continue (pt 1 2nd sample -> SUCCESS)
+            ui, backend = make_ui(
+                actions=[
+                    "continue",
+                    "continue",
+                    "previous",
+                    "continue",
+                    "continue",
+                    "previous",
+                    None,
+                    "previous",
+                    "continue",
+                    "continue",
+                ],
+                max_frames=30,
+            )
+            ui.draw(validate=False, manual=True)
+
+            assert ui._exit is True
+            assert backend.capped is False
+            assert sampled == [0, 1, 0, 1]
+            assert listener.seen == [0, 1, 0, 1]
+        finally:
+            pupil_io.config.calibration_listener = orig_listener
+
+    @pytest.mark.parametrize(
+        "cfg_flag, call_arg, expected",
+        [
+            (False, None, False),
+            (True, None, True),
+            (False, True, True),
+            (True, False, False),
+            (False, 1, True),
+            (True, 0, False),
+        ],
+    )
+    def test_manual_parameter_overrides_config_without_mutating_it(
+        self, make_ui, pupil_io, cfg_flag, call_arg, expected
+    ):
+        orig_flag = pupil_io.config.manual_calibration
+        orig_mode = pupil_io.config.cali_mode
+        pupil_io.config.manual_calibration = cfg_flag
+        try:
+            ui, _ = make_ui(actions=["quit"], max_frames=10)
+            # Check resolved mode right after draw starts (before fallback resets _manual)
+            observed = []
+            orig_check = ui.ui.check_action
+
+            def _spy_check():
+                if not observed:
+                    observed.append(ui._manual)
+                return orig_check()
+
+            ui.ui.check_action = _spy_check
+            ui.draw(validate=False, manual=call_arg)
+
+            assert observed == [expected]
+            assert pupil_io.config.manual_calibration is cfg_flag
+        finally:
+            pupil_io.config.manual_calibration = orig_flag
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_hands_free_and_manual_conflict_raises_value_error(self, make_ui, pupil_io):
+        orig_flag = pupil_io.config.manual_calibration
+        try:
+            ui, _ = make_ui(actions=["quit"])
+            with pytest.raises(ValueError, match="hands_free"):
+                ui.draw(validate=False, hands_free=True, manual=True)
+
+            pupil_io.config.manual_calibration = True
+            with pytest.raises(ValueError, match="hands_free"):
+                ui.draw(validate=False, hands_free=True)
+            with pytest.raises(ValueError, match="hands_free"):
+                ui.draw_hands_free(validate=False)
+
+            # Explicit manual=False overrides config.manual_calibration=True and succeeds
+            ui2, _ = make_ui(actions=["quit"])
+            orig_mode = pupil_io.config.cali_mode
+            try:
+                ui2.draw(validate=False, hands_free=True, manual=False)
+                assert pupil_io.config.manual_calibration is True
+            finally:
+                pupil_io.set_calibration_mode(orig_mode)
+        finally:
+            pupil_io.config.manual_calibration = orig_flag
+
+    def test_invalid_manual_argument_raises_type_error(self, make_ui):
+        ui, _ = make_ui(actions=["quit"])
+        with pytest.raises(TypeError, match="manual"):
+            ui.draw(validate=False, manual="yes")
+
+
+class TestDistanceBarAndSafeRange:
+    def test_safe_z_range_is_50_to_70_cm(self):
+        import pupilio.cali_graphics as cg
+
+        assert cg.Z_SAFE_MAX == -500.0
+        assert cg.Z_SAFE_MIN == -700.0
+        assert cg.Z_OPTIMAL_BASE == -600.0
+        assert cg.DIST_OPTIMAL_MIN_CM == 50.0
+        assert cg.DIST_OPTIMAL_MAX_CM == 70.0
+
+    @pytest.mark.parametrize(
+        "z_mm, expected_cm, expected_status",
+        [
+            (-600.0, "60.0 cm", "Optimal"),
+            (-500.0, "50.0 cm", "Optimal"),
+            (-700.0, "70.0 cm", "Optimal"),
+            (-450.0, "45.0 cm", "Too Close"),
+            (-780.0, "78.0 cm", "Too Far"),
+        ],
+    )
+    def test_distance_bar_renders_distance_and_status_for_all_zones(
+        self, make_ui, pupil_io, z_mm, expected_cm, expected_status
+    ):
+        orig_lang = pupil_io.config._lang
+        pupil_io.config.instruction_language("en-US")
+        try:
+            pupil_io.face_position = lambda: (0, np.array([172.08, 80.0, z_mm], dtype=np.float32))
+            ui, backend = make_ui()
+            ui._hands_free = False
+            ui._draw_adjust_position()
+
+            texts = backend.texts()
+            assert expected_cm in texts
+            assert expected_status in texts
+            assert "50 cm" in texts
+            assert "70 cm" in texts
+        finally:
+            pupil_io.config.instruction_language(orig_lang)
+
+    def test_distance_bar_shows_placeholder_when_face_missing_and_resets_smoothing(
+        self, make_ui, pupil_io
+    ):
+        orig_lang = pupil_io.config._lang
+        pupil_io.config.instruction_language("zh-CN")
+        try:
+            ui, backend = make_ui()
+            ui._hands_free = False
+            ui._smoothed_distance_cm = 60.0
+            pupil_io.face_position = lambda: (0, np.array([np.nan, np.nan, np.nan], dtype=np.float32))
+
+            ui._draw_adjust_position()
+
+            texts = backend.texts()
+            assert "-- cm" in texts
+            assert "未检测到人脸" in texts
+            assert ui._smoothed_distance_cm is None
+        finally:
+            pupil_io.config.instruction_language(orig_lang)
+
+    def test_hands_free_rejects_45cm_and_75cm_outside_50_to_70_cm(self, make_ui, pupil_io):
+        from pupilio.misc import CameraMode
+
+        optimal_y = 80.0 if pupil_io.camera_mode == CameraMode.CAMERA_MODE_SYNC_200 else (
+            110.0 if pupil_io.config.sampling_rate == 200 else 130.0
+        )
+        for bad_z in (-450.0, -750.0):
+            ui, _ = make_ui()
+            ui._hands_free = True
+            ui._hands_free_adjust_head_wait_time = 0
+            ui._sound_pos = None
+            pupil_io.face_position = lambda z=bad_z: (
+                0,
+                np.array([172.08, optimal_y, z], dtype=np.float32),
+            )
+            ui._draw_adjust_position()
+            assert ui._phase_adjust_position is True
+

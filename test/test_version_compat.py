@@ -126,15 +126,15 @@ class TestPygameExample(_ExampleTestBase):
         from auto_cali_graphics import AutoCalibrationUI
 
         # Signature MUST match Pupilio.calibration_draw's real parameter order:
-        #     (self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False)
+        #     (self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False, manual=None)
         # so positional calls from the example bind the same way they would in production.
         def mock_calibration_draw(self_obj, screen=None, validate=False,
                                   bg_color=(255, 255, 255), hands_free=False,
-                                  skip_pos_adjust=False):
+                                  skip_pos_adjust=False, manual=None):
             ui_backend = PyGameUIBackend(screen, config=self_obj.config)
             cali_ui = AutoCalibrationUI(self_obj, ui_backend)
             cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free,
-                         skip_pos_adjust=skip_pos_adjust)
+                         skip_pos_adjust=skip_pos_adjust, manual=manual)
 
         orig_init = Pupilio.__init__
         def mock_init(self_obj, config=None):
@@ -180,11 +180,11 @@ class TestPsychoPyExample(_ExampleTestBase):
         # Same signature contract as the Pygame mock above.
         def mock_calibration_draw(self_obj, screen=None, validate=False,
                                   bg_color=(255, 255, 255), hands_free=False,
-                                  skip_pos_adjust=False):
+                                  skip_pos_adjust=False, manual=None):
             ui_backend = PsychoPyUIBackend(screen, config=self_obj.config)
             cali_ui = AutoCalibrationUI(self_obj, ui_backend)
             cali_ui.draw(validate=validate, bg_color=bg_color, hands_free=hands_free,
-                         skip_pos_adjust=skip_pos_adjust)
+                         skip_pos_adjust=skip_pos_adjust, manual=manual)
 
         orig_init = Pupilio.__init__
         def mock_init(self_obj, config=None):

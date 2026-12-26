@@ -22,6 +22,7 @@ class TestDefaults:
 
     def test_hardware_is_used_unless_simulation_is_requested(self, config):
         assert config.simulation_mode is False
+        assert config.manual_calibration is False
 
     def test_sampling_rate_defaults_to_auto_select(self, config):
         # 0 means "let Pupilio.__init__ pick the highest supported rate"; the
@@ -188,6 +189,18 @@ class TestSimulationMode:
     def test_rejects_anything_else(self, config, value):
         with pytest.raises(TypeError):
             config.simulation_mode = value
+
+
+class TestManualCalibration:
+    @pytest.mark.parametrize("value, expected", [(True, True), (False, False), (1, True), (0, False)])
+    def test_accepts_bools_and_zero_or_one(self, config, value, expected):
+        config.manual_calibration = value
+        assert config.manual_calibration is expected
+
+    @pytest.mark.parametrize("value", [2, -1, "true", None, 1.0])
+    def test_rejects_anything_else(self, config, value):
+        with pytest.raises(TypeError):
+            config.manual_calibration = value
 
 
 class TestInstructionLanguage:

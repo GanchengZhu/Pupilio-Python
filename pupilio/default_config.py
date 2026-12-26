@@ -104,6 +104,11 @@ class DefaultConfig:
             - `simulation_mode` (bool): Switch of simulation mode. If true, use your mouse to replace the eye position.
                 Default is false.
 
+        Manual Calibration:
+            - `manual_calibration` (bool): When True, calibration targets wait for the operator to press
+                Space/Enter (or left-click) before sampling each point, and Backspace cancels sampling
+                or steps back to the previous target (EyeLink-style). Default is False.
+
         LabStreamingLayer (LSL) Settings:
             - `enable_lsl` (bool): Enable real-time streaming to LabStreamingLayer. Default is False.
             - `lsl_gaze_stream_name` (str): Name of the continuous gaze stream in LSL. Default is "Pupilio_Gaze".
@@ -188,6 +193,7 @@ class DefaultConfig:
         self.active_eye = ActiveEye.BINO_EYE
 
         self._simulation_mode = False
+        self._manual_calibration = False
 
         # 0 means "auto-select the highest supported rate at init time" — see
         # Pupilio.__init__ in core.py, which resolves it against HARDWARE_RATES.
@@ -316,6 +322,23 @@ class DefaultConfig:
                 f"got {type(value).__name__}"
             )
         self._simulation_mode = coerced
+
+    @property
+    def manual_calibration(self):
+        return self._manual_calibration
+
+    @manual_calibration.setter
+    def manual_calibration(self, value):
+        if isinstance(value, bool):
+            coerced = value
+        elif isinstance(value, int) and value in (0, 1):
+            coerced = bool(value)
+        else:
+            raise TypeError(
+                f"manual_calibration must be a bool or 0/1, "
+                f"got {type(value).__name__}"
+            )
+        self._manual_calibration = coerced
 
     @property
     def lsl_stream_mode(self) -> str:

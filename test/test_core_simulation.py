@@ -298,3 +298,54 @@ class TestActiveEyeModes:
         finally:
             tracker.release()
 
+
+class TestArbitraryOrderAndManualCalibration:
+    def test_dummy_calibration_supports_arbitrary_point_order_and_skips_completed(self, simulation_config):
+        from pupilio import Pupilio
+
+        simulation_config.cali_mode = CalibrationMode.TWO_POINTS
+        tracker = Pupilio(config=simulation_config)
+        try:
+            assert tracker.recalibrate() == ET_ReturnCode.ET_SUCCESS
+
+            # Complete point 1 BEFORE point 0 (reverse order)
+            statuses_p1 = [tracker.calibration(1) for _ in range(100)]
+            assert all(s == ET_ReturnCode.ET_CALI_CONTINUE for s in statuses_p1[:-1])
+            assert statuses_p1[-1] == ET_ReturnCode.ET_CALI_NEXT_POINT
+
+            # Repeating completed point 1 must not re-sample; returns NEXT_POINT immediately
+            assert tracker.calibration(1) == ET_ReturnCode.ET_CALI_NEXT_POINT
+
+            # Completing point 0 finishes all points and returns ET_SUCCESS
+            statuses_p0 = [tracker.calibration(0) for _ in range(100)]
+            assert all(s == ET_ReturnCode.ET_CALI_CONTINUE for s in statuses_p0[:-1])
+            assert statuses_p0[-1] == ET_ReturnCode.ET_SUCCESS
+
+            # After recalibrate(), point 1 requires sampling again
+            assert tracker.recalibrate() == ET_ReturnCode.ET_SUCCESS
+            assert tracker.calibration(1) == ET_ReturnCode.ET_CALI_CONTINUE
+        finally:
+            tracker.release()
+
+    def test_cali_param_validation_returns_bad_cali_data(self, pupil_io):
+        assert pupil_io.get_cali_param_size() == 168
+        blob = pupil_io.get_cali_param()
+        assert len(blob) == 168
+        assert pupil_io.set_cali_param(b"BADDATA!") == ET_ReturnCode.ET_BAD_CALI_DATA
+        assert pupil_io.set_cali_param(blob) == ET_ReturnCode.ET_SUCCESS
+        # Restore clean calibration state for other tests sharing the session fixture
+        assert pupil_io.recalibrate() == ET_ReturnCode.ET_SUCCESS
+
+    def test_calibration_draw_rejects_hands_free_with_manual(self, pupil_io):
+        orig_flag = pupil_io.config.manual_calibration
+        try:
+            with pytest.raises(ValueError, match="hands_free"):
+                pupil_io.calibration_draw(hands_free=True, manual=True)
+
+            pupil_io.config.manual_calibration = True
+            with pytest.raises(ValueError, match="hands_free"):
+                pupil_io.calibration_draw(hands_free=True)
+        finally:
+            pupil_io.config.manual_calibration = orig_flag
+
+

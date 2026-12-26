@@ -69,6 +69,12 @@ class TestPyGameUIBackend:
     def test_draw_rect(self, backend, line_width):
         backend.draw_rect((100, 100, 200, 150), (255, 0, 0), line_width)
 
+    @pytest.mark.parametrize("color", [(16, 185, 129), (16, 185, 129, 128)])
+    def test_draw_rounded_rect_and_alpha_circle(self, backend, color):
+        backend.draw_rounded_rect((100, 100, 200, 60), color, radius=14, line_width=0)
+        backend.draw_rounded_rect((100, 100, 200, 60), color, radius=14, line_width=2)
+        backend.draw_circle(200, 130, 12, color, line_width=0)
+
     @pytest.mark.parametrize("align", ["center", "left", "right"])
     def test_draw_text_alignments(self, backend, align):
         backend.draw_text("Pupilio", "Arial", 24, (0, 0, 0), (100, 100, 400, 40), align)
@@ -121,6 +127,7 @@ class TestPyGameUIBackend:
         [
             ("K_RETURN", "continue"),
             ("K_SPACE", "continue"),
+            ("K_BACKSPACE", "previous"),
             ("K_r", "recali"),
             ("K_q", "quit"),
             ("K_ESCAPE", "quit"),

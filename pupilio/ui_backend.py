@@ -122,6 +122,15 @@ class UIBackend:
         """
         raise NotImplementedError
 
+    def draw_rounded_rect(self, rect: Tuple[int, int, int, int], color: Tuple[int, ...], radius: int=0, line_width: int=0):
+        """
+        Draw a rectangle with rounded corners (supports optional RGBA 4-tuple).
+
+        Subclasses may override for native anti-aliased rounded corners and alpha
+        blending; the default falls back to :meth:`draw_rect`.
+        """
+        self.draw_rect(rect, tuple(color[:3]), line_width)
+
     def draw_text(self, text: str, font_name: str, font_size: int, text_color: Tuple[int, int, int], rect: Tuple[int, int, int, int], align='center'):
         """
         Draw a single line of text positioned within a rectangle.
@@ -163,7 +172,8 @@ class UIBackend:
         Poll input and report the participant's requested action.
 
         Returns:
-            str | None: 'continue' to advance, 'recali' to restart calibration,
+            str | None: 'continue' to advance/accept, 'previous' to cancel or step
+            back during manual calibration, 'recali' to restart calibration,
             'toggle_preview' to flip the camera preview, 'quit' to abort, or None
             when nothing was pressed.
         """
@@ -209,6 +219,8 @@ class PsychoPyUIBackend(UIBackend):
         self.circle_stim = visual.ShapeStim(win, vertices='circle', colorSpace='rgb255', units='pix', autoLog=False)
         self.line_stim = visual.ShapeStim(win, vertices=[(0, 0), (0, 0)], colorSpace='rgb255', units='pix', closeShape=False, autoLog=False)
         self.rect_stim = visual.ShapeStim(win, vertices='rectangle', colorSpace='rgb255', units='pix', anchor='top-left', autoLog=False)
+        self.rounded_rect_stim = visual.ShapeStim(win, vertices='rectangle', colorSpace='rgb255', units='pix', autoLog=False)
+        self._rounded_rect_vert_cache = OrderedDict()
         self.image_cache, self.texture_cache, self.texture_src = ({}, {}, {})
         self.text_slots = OrderedDict()
         self.desktop = Desktop()
@@ -230,10 +242,13 @@ class PsychoPyUIBackend(UIBackend):
         return (x - w / 2, h / 2 - y)
 
     def draw_circle(self, x, y, radius, color, line_width=0):
+        rgb = tuple(color[:3])
+        opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
         self.circle_stim.pos = self.pixel_to_psychopy_coordinate(x, y)
         self.circle_stim.size = (2 * radius, 2 * radius)
-        self.circle_stim.lineColor = color if line_width > 0 else None
-        self.circle_stim.fillColor = color if line_width == 0 else None
+        self.circle_stim.opacity = opacity
+        self.circle_stim.lineColor = rgb if line_width > 0 else None
+        self.circle_stim.fillColor = rgb if line_width == 0 else None
         self.circle_stim.lineWidth = max(1, line_width)
         self.circle_stim.draw()
 
@@ -241,7 +256,8 @@ class PsychoPyUIBackend(UIBackend):
         start = self.pixel_to_psychopy_coordinate(sx, sy)
         end = self.pixel_to_psychopy_coordinate(ex, ey)
         self.line_stim.vertices = [start, end]
-        self.line_stim.lineColor = color
+        self.line_stim.lineColor = tuple(color[:3])
+        self.line_stim.opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
         self.line_stim.lineWidth = line_width
         self.line_stim.draw()
     MAX_IMAGE_SIDE = 512
@@ -282,12 +298,61 @@ class PsychoPyUIBackend(UIBackend):
         stim.draw()
 
     def draw_rect(self, rect, color, line_width=0):
+        rgb = tuple(color[:3])
+        opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
         self.rect_stim.pos = self.pixel_to_psychopy_coordinate(rect[0], rect[1])
         self.rect_stim.size = rect[2:]
-        self.rect_stim.lineColor = color if line_width > 0 else None
-        self.rect_stim.fillColor = color if line_width == 0 else None
+        self.rect_stim.opacity = opacity
+        self.rect_stim.lineColor = rgb if line_width > 0 else None
+        self.rect_stim.fillColor = rgb if line_width == 0 else None
         self.rect_stim.lineWidth = max(1, line_width)
         self.rect_stim.draw()
+
+    def _get_rounded_rect_vertices(self, w, h, radius):
+        w = max(1.0, float(w))
+        h = max(1.0, float(h))
+        r = max(0.0, min(float(radius), w / 2.0, h / 2.0))
+        key = (round(w, 1), round(h, 1), round(r, 1))
+        verts = self._rounded_rect_vert_cache.get(key)
+        if verts is not None:
+            self._rounded_rect_vert_cache.move_to_end(key)
+            return verts
+        hw, hh = w / 2.0, h / 2.0
+        if r < 0.5:
+            verts = [(-hw, hh), (hw, hh), (hw, -hh), (-hw, -hh)]
+        else:
+            import math
+            steps = 8
+            corners = [
+                (hw - r, hh - r, 0.0, math.pi / 2.0),
+                (-hw + r, hh - r, math.pi / 2.0, math.pi),
+                (-hw + r, -hh + r, math.pi, 1.5 * math.pi),
+                (hw - r, -hh + r, 1.5 * math.pi, 2.0 * math.pi),
+            ]
+            verts = []
+            for cx, cy, a0, a1 in corners:
+                for i in range(steps + 1):
+                    ang = a0 + (a1 - a0) * i / steps
+                    verts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        self._rounded_rect_vert_cache[key] = verts
+        if len(self._rounded_rect_vert_cache) > 128:
+            self._rounded_rect_vert_cache.popitem(last=False)
+        return verts
+
+    def draw_rounded_rect(self, rect, color, radius=0, line_width=0):
+        x, y, w, h = rect
+        if w <= 0 or h <= 0:
+            return
+        rgb = tuple(color[:3])
+        opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
+        verts = self._get_rounded_rect_vertices(w, h, radius)
+        self.rounded_rect_stim.vertices = verts
+        self.rounded_rect_stim.pos = self.pixel_to_psychopy_coordinate(x + w / 2.0, y + h / 2.0)
+        self.rounded_rect_stim.opacity = opacity
+        self.rounded_rect_stim.lineColor = rgb if line_width > 0 else None
+        self.rounded_rect_stim.fillColor = rgb if line_width == 0 else None
+        self.rounded_rect_stim.lineWidth = max(1, line_width)
+        self.rounded_rect_stim.draw()
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
         wrap_width = min(960, max(1, rect[2]))
@@ -343,11 +408,13 @@ class PsychoPyUIBackend(UIBackend):
     def check_action(self):
         if 'f10' in self.event.getKeys(keyList=['f10']) or getattr(self.win.backend.winHandle, 'has_exit', False):
             raise UserAbort('F10/window close requested')
-        keys = self.event.getKeys(keyList=['return', 'space', 'r', 'q', 'escape', 'p'])
+        keys = self.event.getKeys(keyList=['return', 'space', 'backspace', 'r', 'q', 'escape', 'p'])
         if 'q' in keys or 'escape' in keys:
             return 'quit'
         if 'return' in keys or 'space' in keys:
             return 'continue'
+        if 'backspace' in keys:
+            return 'previous'
         if 'r' in keys:
             return 'recali'
         if 'p' in keys:
@@ -413,9 +480,15 @@ class PyGameUIBackend(UIBackend):
         """
         super().__init__(win)
         import pygame
+        try:
+            import pygame.gfxdraw as gfxdraw
+        except Exception:
+            gfxdraw = None
         self.pygame = pygame
+        self._gfxdraw = gfxdraw
         self._image_cache = {}
         self._scaled_image_cache = OrderedDict()
+        self._rounded_rect_cache = OrderedDict()
         self._texture_cache = {}
         self._texture_src = {}
         self._font_cache = {}
@@ -432,10 +505,33 @@ class PyGameUIBackend(UIBackend):
         self.pygame.font.init()
 
     def draw_circle(self, x, y, radius, color, line_width=0):
-        self.pygame.draw.circle(self.win, color, (int(x), int(y)), int(radius), line_width)
+        cx, cy, r = int(round(x)), int(round(y)), int(round(radius))
+        if r <= 0:
+            return
+        has_alpha = len(color) >= 4 and int(color[3]) < 255
+        if has_alpha:
+            pad = max(2, int(line_width) + 2)
+            side = (r + pad) * 2
+            surf = self.pygame.Surface((side, side), self.pygame.SRCALPHA)
+            rgba = (int(color[0]), int(color[1]), int(color[2]), int(color[3]))
+            surf.fill((rgba[0], rgba[1], rgba[2], 0))
+            center = r + pad
+            if line_width == 0 and self._gfxdraw is not None:
+                self._gfxdraw.filled_circle(surf, center, center, r, rgba)
+                self._gfxdraw.aacircle(surf, center, center, r, rgba)
+            else:
+                self.pygame.draw.circle(surf, rgba, (center, center), r, int(line_width))
+            self.win.blit(surf, (cx - center, cy - center))
+            return
+        rgb = (int(color[0]), int(color[1]), int(color[2]))
+        if line_width == 0 and self._gfxdraw is not None and -30000 < cx < 30000 and -30000 < cy < 30000:
+            self._gfxdraw.filled_circle(self.win, cx, cy, r, rgb)
+            self._gfxdraw.aacircle(self.win, cx, cy, r, rgb)
+        else:
+            self.pygame.draw.circle(self.win, rgb, (cx, cy), r, int(line_width))
 
     def draw_line(self, sx, sy, ex, ey, color, line_width):
-        self.pygame.draw.line(self.win, color, (sx, sy), (ex, ey), line_width)
+        self.pygame.draw.line(self.win, tuple(color[:3]), (sx, sy), (ex, ey), int(line_width))
 
     def draw_image(self, img_path: str, rect: Tuple[int, int, int, int]):
         if img_path not in self._image_cache:
@@ -465,7 +561,41 @@ class PyGameUIBackend(UIBackend):
         self.win.blit(self._texture_cache[key], (int(rect[0]), int(rect[1])))
 
     def draw_rect(self, rect, color, line_width):
-        self.pygame.draw.rect(self.win, color, (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])), int(line_width))
+        self.pygame.draw.rect(self.win, tuple(color[:3]), (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])), int(line_width))
+
+    def draw_rounded_rect(self, rect, color, radius=0, line_width=0):
+        x, y, w, h = int(round(rect[0])), int(round(rect[1])), int(round(rect[2])), int(round(rect[3]))
+        if w <= 0 or h <= 0:
+            return
+        r = max(0, min(int(round(radius)), w // 2, h // 2))
+        lw = int(line_width)
+        alpha = int(color[3]) if len(color) >= 4 else 255
+        rgba = (int(color[0]), int(color[1]), int(color[2]), alpha)
+        if r == 0 and alpha >= 255:
+            self.pygame.draw.rect(self.win, rgba[:3], (x, y, w, h), width=lw)
+            return
+        cache_key = (w, h, r, lw, rgba)
+        smooth = self._rounded_rect_cache.get(cache_key)
+        if smooth is None:
+            # 2x supersampled SRCALPHA render pre-filled with transparent target RGB
+            # so smoothscale never blends into black (0, 0, 0, 0) on rounded corners.
+            scale = 2
+            surf = self.pygame.Surface((w * scale, h * scale), self.pygame.SRCALPHA)
+            surf.fill((rgba[0], rgba[1], rgba[2], 0))
+            self.pygame.draw.rect(
+                surf,
+                rgba,
+                (0, 0, w * scale, h * scale),
+                width=lw * scale if lw > 0 else 0,
+                border_radius=r * scale,
+            )
+            smooth = self.pygame.transform.smoothscale(surf, (w, h))
+            self._rounded_rect_cache[cache_key] = smooth
+            if len(self._rounded_rect_cache) > 64:
+                self._rounded_rect_cache.popitem(last=False)
+        else:
+            self._rounded_rect_cache.move_to_end(cache_key)
+        self.win.blit(smooth, (x, y))
 
     def _get_font(self, font_name, font_size):
         cache_key = (font_name, int(font_size))
@@ -537,6 +667,8 @@ class PyGameUIBackend(UIBackend):
                     return 'quit'
                 if event.key in [self.pygame.K_RETURN, self.pygame.K_SPACE]:
                     return 'continue'
+                if event.key == self.pygame.K_BACKSPACE:
+                    return 'previous'
                 if event.key == self.pygame.K_r:
                     return 'recali'
                 if event.key == self.pygame.K_p:

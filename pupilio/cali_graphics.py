@@ -57,12 +57,18 @@ SCALE_X = 7.0
 SCALE_Y = 10.0
 BEST_RANGE_R = 80.0
 BOUNDARY_R = 320.0
-K_Z_RADIUS = 1.0
+K_Z_RADIUS = 0.5
 PREVIEW_FPS = 20
 MIN_FACE_R = 10.0
-Z_OPTIMAL_BASE = -500.0
-Z_SAFE_MIN = -600.0
-Z_SAFE_MAX = -400.0
+Z_OPTIMAL_BASE = -600.0
+Z_SAFE_MIN = -700.0
+Z_SAFE_MAX = -500.0
+DIST_BAR_MIN_CM = 30.0
+DIST_BAR_MAX_CM = 90.0
+DIST_OPTIMAL_MIN_CM = 50.0
+DIST_OPTIMAL_MAX_CM = 70.0
+DIST_CAUTION_MARGIN_CM = 8.0
+DIST_SMOOTH_ALPHA = 0.25
 LINE_THICK_BOUND = 6
 LINE_THICK_BEST = 3
 COLOR_GREEN = (0, 255, 0)
@@ -190,6 +196,11 @@ class CalibrationUI:
         self._clear_frames_remaining = 0
         self._fallback_to_no_cali_mode = False
         self._skip_pos_adjust = False
+        self._manual = False
+        self._manual_collecting = False
+        self._calibration_completed_points = set()
+        self._bg_color = (255, 255, 255)
+        self._smoothed_distance_cm = None
         self._just_pos_sound_once = False
         self._hands_free_preparing_wait_time = 3
         self._preview_imgs = None
@@ -243,6 +254,207 @@ class CalibrationUI:
             self.ui.draw_text(t, self._font_name, 32, COLOR_BLACK, (cx - 400, cy + shift - 40, 800, 40))
             shift += 64
 
+    def _distance_bar_labels(self):
+        """Return localized (title, optimal, too_close, too_far, no_face) strings."""
+        lang = str(getattr(self.config, '_lang', 'en-US') or 'en-US').lower()
+        if lang in ('zh', 'zh-cn', 'zh-sg'):
+            return ('屏幕距离', '距离合适', '距离过近 · 请后移', '距离过远 · 请靠近', '未检测到人脸')
+        if lang in ('zh-tw', 'zh-hk', 'zh-mo'):
+            return ('螢幕距離', '距離合適', '距離過近 · 請後移', '距離過遠 · 請靠近', '未檢測到人臉')
+        if lang.startswith('jp') or lang.startswith('ja'):
+            return ('画面距離', '距離適切', '近すぎます', '遠すぎます', '顔未検出')
+        if lang.startswith('ko'):
+            return ('화면 거리', '적정 거리', '너무 가까움', '너무 멂', '얼굴 미감지')
+        if lang.startswith('fr'):
+            return ('Distance écran', 'Optimale', 'Trop proche', 'Trop loin', 'Aucun visage')
+        if lang.startswith('es'):
+            return ('Distancia', 'Óptima', 'Muy cerca', 'Muy lejos', 'Sin rostro')
+        return ('Screen Distance', 'Optimal', 'Too Close', 'Too Far', 'No Face')
+
+    def _draw_distance_bar(self, face_mm_z, has_face):
+        """
+        Render a refined floating distance gauge below the head-position box.
+
+        Displays the participant's live distance from the screen in centimetres
+        across a 30-90 cm rail with the recommended 50-70 cm window highlighted
+        in emerald at the centre, adapting automatically to light and dark
+        backgrounds.
+        """
+        title_txt, optimal_txt, close_txt, far_txt, no_face_txt = self._distance_bar_labels()
+        bg = getattr(self, '_bg_color', (255, 255, 255))
+        lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+        is_dark = lum < 120.0
+
+        # Exponential smoothing avoids jittery thumb motion on 1 mm sensor noise
+        if has_face and np.isfinite(face_mm_z) and face_mm_z != 0:
+            raw_cm = abs(float(face_mm_z)) / 10.0
+            if self._smoothed_distance_cm is None:
+                self._smoothed_distance_cm = raw_cm
+            else:
+                self._smoothed_distance_cm = (
+                    DIST_SMOOTH_ALPHA * raw_cm + (1.0 - DIST_SMOOTH_ALPHA) * self._smoothed_distance_cm
+                )
+            dist_cm = self._smoothed_distance_cm
+            has_valid_dist = True
+        else:
+            self._smoothed_distance_cm = None
+            dist_cm = None
+            has_valid_dist = False
+
+        # Adaptive card palette
+        if is_dark:
+            card_bg = (30, 41, 59)
+            card_border = (51, 65, 85)
+            shadow_near = (0, 0, 0, 75)
+            shadow_far = (0, 0, 0, 40)
+            track_bg = (51, 65, 85)
+            safe_zone_bg = (6, 95, 70)
+            safe_zone_core = (16, 185, 129, 195)
+            safe_tick_color = (52, 211, 153)
+            primary_text = (248, 250, 252)
+            muted_text = (148, 163, 184)
+            optimal_tick_text = (52, 211, 153)
+        else:
+            card_bg = (248, 250, 252) if lum > 235.0 else (255, 255, 255)
+            card_border = (226, 232, 240)
+            shadow_near = (15, 23, 42, 18)
+            shadow_far = (15, 23, 42, 10)
+            track_bg = (226, 232, 240)
+            safe_zone_bg = (167, 243, 208)
+            safe_zone_core = (16, 185, 129, 170)
+            safe_tick_color = (16, 185, 129)
+            primary_text = (15, 23, 42)
+            muted_text = (100, 116, 139)
+            optimal_tick_text = (5, 150, 105)
+
+        # State-driven accent, badge, and readout colours
+        if not has_valid_dist:
+            accent = (148, 163, 184)
+            badge_bg = (51, 65, 85) if is_dark else (241, 245, 249)
+            badge_fg = (203, 213, 225) if is_dark else (100, 116, 139)
+            value_color = (148, 163, 184)
+            status_txt = no_face_txt
+            value_txt = '-- cm'
+        elif DIST_OPTIMAL_MIN_CM <= dist_cm <= DIST_OPTIMAL_MAX_CM:
+            accent = (16, 185, 129)
+            badge_bg = (6, 78, 59) if is_dark else (209, 250, 229)
+            badge_fg = (110, 231, 183) if is_dark else (4, 120, 87)
+            value_color = primary_text
+            status_txt = optimal_txt
+            value_txt = f'{dist_cm:.1f} cm'
+        elif (
+            DIST_OPTIMAL_MIN_CM - DIST_CAUTION_MARGIN_CM <= dist_cm < DIST_OPTIMAL_MIN_CM
+            or DIST_OPTIMAL_MAX_CM < dist_cm <= DIST_OPTIMAL_MAX_CM + DIST_CAUTION_MARGIN_CM
+        ):
+            accent = (245, 158, 11)
+            badge_bg = (120, 53, 15) if is_dark else (254, 243, 199)
+            badge_fg = (253, 230, 138) if is_dark else (180, 83, 9)
+            value_color = (251, 191, 36) if is_dark else (217, 119, 6)
+            status_txt = close_txt if dist_cm < DIST_OPTIMAL_MIN_CM else far_txt
+            value_txt = f'{dist_cm:.1f} cm'
+        else:
+            accent = (239, 68, 68)
+            badge_bg = (127, 29, 29) if is_dark else (254, 226, 226)
+            badge_fg = (252, 165, 165) if is_dark else (185, 28, 28)
+            value_color = (248, 113, 113) if is_dark else (220, 38, 38)
+            status_txt = close_txt if dist_cm < DIST_OPTIMAL_MIN_CM else far_txt
+            value_txt = f'{dist_cm:.1f} cm'
+
+        # Card geometry: aligned to head-box width (640 px on 1080p), clamped cleanly on small viewports
+        card_w = min(640, max(440, int(self._screen_width * 0.40)))
+        card_h = 116
+        card_x = int(self._screen_width / 2.0 - card_w / 2.0)
+        card_y = min(int(self._screen_height / 2.0 + BOUNDARY_R + 28), self._screen_height - card_h - 22)
+        card_radius = 18
+
+        # Layered subtle drop shadow + razor-sharp 1 px border + elevated rounded card
+        self.ui.draw_rounded_rect((card_x - 1, card_y + 5, card_w + 2, card_h), shadow_far, radius=card_radius + 1)
+        self.ui.draw_rounded_rect((card_x, card_y + 2, card_w, card_h), shadow_near, radius=card_radius)
+        self.ui.draw_rounded_rect((card_x, card_y, card_w, card_h), card_border, radius=card_radius)
+        self.ui.draw_rounded_rect((card_x + 1, card_y + 1, card_w - 2, card_h - 2), card_bg, radius=card_radius - 1)
+
+        pad_x = 26
+        # Header row: status dot + title | centered status pill | right-aligned live cm readout
+        dot_x = card_x + pad_x + 6
+        dot_y = card_y + 28
+        if has_valid_dist:
+            self.ui.draw_circle(dot_x, dot_y, 9, (accent[0], accent[1], accent[2], 48), 0)
+        self.ui.draw_circle(dot_x, dot_y, 5, accent, 0)
+        self.ui.draw_text(
+            title_txt,
+            self._font_name,
+            17,
+            primary_text,
+            (card_x + pad_x + 20, card_y + 14, 175, 28),
+            align='left',
+        )
+
+        badge_w = min(192, max(136, int(card_w * 0.29)))
+        badge_h = 26
+        badge_x = card_x + (card_w - badge_w) // 2
+        badge_y = card_y + 15
+        self.ui.draw_rounded_rect((badge_x, badge_y, badge_w, badge_h), badge_bg, radius=13)
+        self.ui.draw_text(
+            status_txt,
+            self._font_name,
+            14,
+            badge_fg,
+            (badge_x, badge_y, badge_w, badge_h),
+            align='center',
+        )
+
+        self.ui.draw_text(
+            value_txt,
+            self._font_name,
+            23,
+            value_color,
+            (card_x + card_w - pad_x - 138, card_y + 12, 138, 32),
+            align='right',
+        )
+
+        # Track rail + centered 50-70 cm emerald optimal band
+        track_x = card_x + pad_x
+        track_w = card_w - 2 * pad_x
+        track_y = card_y + 58
+        track_h = 14
+        track_cy = track_y + track_h // 2
+        span_cm = DIST_BAR_MAX_CM - DIST_BAR_MIN_CM
+
+        self.ui.draw_rounded_rect((track_x, track_y, track_w, track_h), track_bg, radius=track_h // 2)
+
+        opt_x0 = track_x + int(round(track_w * (DIST_OPTIMAL_MIN_CM - DIST_BAR_MIN_CM) / span_cm))
+        opt_x1 = track_x + int(round(track_w * (DIST_OPTIMAL_MAX_CM - DIST_BAR_MIN_CM) / span_cm))
+        opt_w = max(8, opt_x1 - opt_x0)
+        opt_mid_x = (opt_x0 + opt_x1) // 2
+
+        self.ui.draw_rounded_rect((opt_x0, track_y, opt_w, track_h), safe_zone_bg, radius=2)
+        self.ui.draw_rounded_rect((opt_x0 + 1, track_y + 2, max(4, opt_w - 2), track_h - 4), safe_zone_core, radius=2)
+
+        # Precision boundary ticks at 50 cm & 70 cm, plus subtle 60 cm centre notch
+        self.ui.draw_line(opt_x0, track_y - 4, opt_x0, track_y + track_h + 4, safe_tick_color, 2)
+        self.ui.draw_line(opt_x1, track_y - 4, opt_x1, track_y + track_h + 4, safe_tick_color, 2)
+        self.ui.draw_line(opt_mid_x, track_y + 3, opt_mid_x, track_y + track_h - 3, (255, 255, 255, 200), 1)
+
+        # Active multi-layer thumb indicator
+        if has_valid_dist:
+            clamped = max(DIST_BAR_MIN_CM, min(DIST_BAR_MAX_CM, dist_cm))
+            ratio = (clamped - DIST_BAR_MIN_CM) / span_cm
+            thumb_x = track_x + int(round(ratio * track_w))
+            self.ui.draw_circle(thumb_x, track_cy, 15, (accent[0], accent[1], accent[2], 72), 0)
+            self.ui.draw_circle(thumb_x, track_cy + 1, 11, (15, 23, 42, 46), 0)
+            self.ui.draw_circle(thumb_x, track_cy, 11, (255, 255, 255), 0)
+            self.ui.draw_circle(thumb_x, track_cy, 8, accent, 0)
+            self.ui.draw_circle(thumb_x, track_cy, 3, (255, 255, 255), 0)
+
+        # Bottom ruler labels (30, 50, 60, 70, 90 cm)
+        tick_y = card_y + 84
+        tick_h = 20
+        self.ui.draw_text('30 cm', self._font_name, 13, muted_text, (track_x, tick_y, 64, tick_h), align='left')
+        self.ui.draw_text('50 cm', self._font_name, 13, optimal_tick_text, (opt_x0 - 32, tick_y, 64, tick_h), align='center')
+        self.ui.draw_text('60 cm', self._font_name, 13, muted_text, (opt_mid_x - 32, tick_y, 64, tick_h), align='center')
+        self.ui.draw_text('70 cm', self._font_name, 13, optimal_tick_text, (opt_x1 - 32, tick_y, 64, tick_h), align='center')
+        self.ui.draw_text('90 cm', self._font_name, 13, muted_text, (track_x + track_w - 64, tick_y, 64, tick_h), align='right')
+
     def _draw_adjust_position(self):
         """
         Draw the head-positioning guide for one frame.
@@ -261,12 +473,19 @@ class CalibrationUI:
         center_y = self._screen_height / 2.0
         _status, _face_position = self._pupil_io.face_position()
         face_mm_z = _face_position[2] if _face_position is not None else np.nan
-        has_face = _face_position is not None and (not np.isnan(face_mm_z)) and (not np.isnan(_face_position[0])) and (not np.isnan(_face_position[1]))
+        has_face = (
+            _face_position is not None
+            and np.isfinite(face_mm_z)
+            and face_mm_z != 0
+            and np.isfinite(_face_position[0])
+            and np.isfinite(_face_position[1])
+        )
         if not has_face:
             self.ui.draw_rect((int(center_x - BOUNDARY_R), int(center_y - BOUNDARY_R), int(BOUNDARY_R * 2), int(BOUNDARY_R * 2)), COLOR_RED, LINE_THICK_BOUND)
             self.ui.draw_circle(center_x, center_y, BEST_RANGE_R, COLOR_YELLOW, LINE_THICK_BEST)
             instruction_text = self.config.instruction_head_center
             self._draw_text_center(instruction_text, x_offset=0, y_offset=int(BEST_RANGE_R + 20))
+            self._draw_distance_bar(face_mm_z, has_face=False)
             if self._hands_free:
                 self._hands_free_start_timestamp = 0
             return
@@ -293,6 +512,7 @@ class CalibrationUI:
         self.ui.draw_circle(center_x, center_y, BEST_RANGE_R, COLOR_YELLOW, LINE_THICK_BEST)
         if instruction_text:
             self._draw_text_center(instruction_text, x_offset=int(face_px_x - center_x), y_offset=int(face_px_y + face_radius + 20 - center_y))
+        self._draw_distance_bar(face_mm_z, has_face=True)
         if self._hands_free:
             safe_z_range = Z_SAFE_MIN <= face_mm_z <= Z_SAFE_MAX
             audio_done = self._sound_pos is None or self._sound_pos.get_num_channels() == 0
@@ -380,48 +600,31 @@ class CalibrationUI:
         """
         self._draw_text_center(f'{self.config.instruction_calibration_failed}\n{self.config.instruction_recalibration}\n{self.config.instruction_calibration_over}')
 
-    def _draw_calibration_point(self):
-        """
-        Show the current calibration target and feed samples to the tracker.
+    def _resolve_manual_mode(self, manual):
+        """Resolve effective manual calibration flag: explicit argument overrides config."""
+        if manual is None:
+            return bool(getattr(self.config, 'manual_calibration', False))
+        if isinstance(manual, bool):
+            return manual
+        if isinstance(manual, int) and manual in (0, 1):
+            return bool(manual)
+        raise TypeError(f'manual must be None, bool, or 0/1, got {type(manual).__name__}')
 
-        Draws the target with a ping-pong size animation that draws the eye to it, and calls
-        :meth:`~pupilio.core.Pupilio.calibration` each frame. Advances to the next target or
-        ends the calibration phase according to the returned status code, notifying
-        ``config.calibration_listener`` whenever a new target appears.
-        """
-        if self._calibration_timer == 0:
-            self.stop_sound(self._sound_beep)
-            self.play_sound(self._sound_beep)
-            self._calibration_timer = time.time()
-        time_elapsed = time.time() - self._calibration_timer
-        _status = self._pupil_io.calibration(self._calibration_point_index)
-        if _status == ET_ReturnCode.ET_CALI_NEXT_POINT.value:
-            if self._calibration_point_index + 1 == len(self._pupil_io.calibration_points):
-                self.stop_sound(self._sound_beep)
-                self._finish_calibration()
-                return
-            else:
-                self._calibration_point_index += 1
-                self._calibration_timer = 0
-                if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
-                    self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
-        elif _status == ET_ReturnCode.ET_SUCCESS.value:
-            self.stop_sound(self._sound_beep)
-            self._finish_calibration()
-            return
-        elif _status == ET_ReturnCode.ET_FAILED.value:
-            logger.info('Calibration reported ET_FAILED; restarting from instructions if kappa verification is enabled.')
-            self.stop_sound(self._sound_beep)
-            self._phase_calibration = False
-            if self._should_prompt_on_calibration_failure():
-                self._phase_calibration_failed = True
-                self._clear_pending_input()
-                # Grace window so a stale Enter cannot dismiss the failure
-                # prompt in the same frame it appears.
-                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
-            else:
-                self._finish_calibration()
-            return
+    def _select_next_calibration_point(self, n_points):
+        """Choose the next calibration point index, or None when all targets are done."""
+        if not self._manual:
+            next_idx = self._calibration_point_index + 1
+            return next_idx if next_idx < n_points else None
+        for idx in range(self._calibration_point_index + 1, n_points):
+            if idx not in self._calibration_completed_points:
+                return idx
+        for idx in range(0, self._calibration_point_index):
+            if idx not in self._calibration_completed_points:
+                return idx
+        return None
+
+    def _render_calibration_target(self, time_elapsed):
+        """Render the current calibration target with size animation."""
         if int(self._cali_mode) == 0:
             return
         _point = self._pupil_io.calibration_points[self._calibration_point_index]
@@ -437,7 +640,63 @@ class CalibrationUI:
         size = int(_min + (_max - _min) * anim_idx / 9)
         self.ui.draw_image(self.config.cali_target_img, (cx - size // 2, cy - size // 2, size, size))
 
-    def draw(self, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False):
+    def _draw_calibration_point(self):
+        """
+        Show the current calibration target and feed samples to the tracker.
+
+        Draws the target with a ping-pong size animation that draws the eye to it, and calls
+        :meth:`~pupilio.core.Pupilio.calibration` each frame (in manual mode, only after the
+        operator presses Space/Enter or left-clicks to trigger sampling for the active target).
+        Advances to the next target or ends the calibration phase according to the returned
+        status code, notifying ``config.calibration_listener`` whenever a new target appears.
+        """
+        if self._calibration_timer == 0:
+            self.stop_sound(self._sound_beep)
+            self.play_sound(self._sound_beep)
+            self._calibration_timer = time.time()
+        time_elapsed = time.time() - self._calibration_timer
+        if self._manual and int(self._cali_mode) > 0 and not self._manual_collecting:
+            self._render_calibration_target(time_elapsed)
+            return
+        _status = self._pupil_io.calibration(self._calibration_point_index)
+        if _status == ET_ReturnCode.ET_CALI_NEXT_POINT.value:
+            self._calibration_completed_points.add(self._calibration_point_index)
+            self._manual_collecting = False
+            next_idx = self._select_next_calibration_point(len(self._pupil_io.calibration_points))
+            if next_idx is None:
+                self.stop_sound(self._sound_beep)
+                self._finish_calibration()
+                return
+            else:
+                self._calibration_point_index = next_idx
+                self._calibration_timer = 0
+                if self._manual:
+                    self._clear_pending_input()
+                    self._input_grace_until = time.time() + min(INPUT_GRACE_SECONDS, 0.2)
+                if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
+                    self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
+        elif _status == ET_ReturnCode.ET_SUCCESS.value:
+            self._manual_collecting = False
+            self.stop_sound(self._sound_beep)
+            self._finish_calibration()
+            return
+        elif _status == ET_ReturnCode.ET_FAILED.value:
+            self._manual_collecting = False
+            logger.info('Calibration reported ET_FAILED; restarting from instructions if kappa verification is enabled.')
+            self.stop_sound(self._sound_beep)
+            self._phase_calibration = False
+            if self._should_prompt_on_calibration_failure():
+                self._phase_calibration_failed = True
+                self._clear_pending_input()
+                # Grace window so a stale Enter cannot dismiss the failure
+                # prompt in the same frame it appears.
+                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
+            else:
+                self._finish_calibration()
+            return
+        self._render_calibration_target(time_elapsed)
+
+    def draw(self, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False, manual=None):
         """
         Run the calibration routine, blocking until it finishes.
 
@@ -451,9 +710,21 @@ class CalibrationUI:
                 straight into calibration (or the calibration-preparing screen, depending
                 on ``cali_mode``). Used when re-entering after the participant has already
                 been positioned once, which also means the camera preview is not drawn.
+            manual (bool | None): Override ``config.manual_calibration`` for this call.
+                When ``None`` (default), falls back to ``config.manual_calibration`` without
+                mutating ``config``. Mutually exclusive with ``hands_free=True``.
+
+        Raises:
+            TypeError: If ``manual`` is not ``None``, ``bool``, or ``0``/``1``.
+            ValueError: If both ``hands_free`` and effective ``manual`` are enabled.
         """
+        effective_manual = self._resolve_manual_mode(manual)
+        if hands_free and effective_manual:
+            raise ValueError('Cannot enable both hands_free and manual calibration.')
         self.initialize_variables()
+        self._bg_color = bg_color
         self._hands_free = hands_free
+        self._manual = effective_manual
         self._skip_pos_adjust = skip_pos_adjust
         self._cali_mode = getattr(self.config, 'cali_mode', 2)
         if self._cali_mode == 0:
@@ -508,8 +779,13 @@ class CalibrationUI:
                         self._calibration_preparing = False
                         self._phase_calibration = True
                         self._clear_pending_input()
+                        if self._manual:
+                            self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
                         if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
                             self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
+                    elif self._phase_calibration and self._manual and int(self._cali_mode) > 0 and not self._manual_collecting:
+                        self._manual_collecting = True
+                        self._clear_pending_input()
                     elif self._phase_calibration_failed:
                         self._clear_pending_input()
                         self._finish_calibration()
@@ -520,6 +796,20 @@ class CalibrationUI:
                     elif self._phase_validation and self._drawing_validation_result:
                         self._phase_validation = False
                         self._clear_pending_input()
+                elif action == 'previous':
+                    if self._phase_calibration and self._manual and int(self._cali_mode) > 0:
+                        if self._manual_collecting:
+                            self._manual_collecting = False
+                            self._calibration_timer = 0
+                            self.stop_sound(self._sound_beep)
+                            self._clear_pending_input()
+                        elif self._calibration_point_index > 0:
+                            self._calibration_point_index -= 1
+                            self._calibration_timer = 0
+                            self.stop_sound(self._sound_beep)
+                            self._clear_pending_input()
+                            if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
+                                self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
                 elif action == 'toggle_preview':
                     if self._phase_adjust_position and (not self._skip_pos_adjust):
                         self.config.face_previewing = not getattr(self.config, 'face_previewing', True)
@@ -528,7 +818,7 @@ class CalibrationUI:
                     self._drawing_validation_result = False
                     self._phase_calibration_failed = False
                     self.ui.after_draw()
-                    self.draw(self._need_validation, bg_color, self._hands_free)
+                    self.draw(self._need_validation, bg_color, self._hands_free, manual=self._manual)
                     return
                 if self._phase_adjust_position:
                     if self.config.face_previewing and (not self._skip_pos_adjust):
@@ -589,7 +879,7 @@ class CalibrationUI:
             self._need_validation = False
             if hasattr(self.ui, '_calibration_points'):
                 self.ui._calibration_points = None
-            self.draw(validate=False, bg_color=bg_color, hands_free=self._hands_free, skip_pos_adjust=True)
+            self.draw(validate=False, bg_color=bg_color, hands_free=self._hands_free, skip_pos_adjust=True, manual=False)
             return
 
     def draw_hands_free(self, validate=False, bg_color=(255, 255, 255), skip_pos_adjust=False):

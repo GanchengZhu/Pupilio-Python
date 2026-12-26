@@ -833,7 +833,7 @@ class Pupilio:
             logger.warning(f'pupil_io_get_current_gaze returned code {ret}')
         return (left_gaze, right_gaze, bino_gaze)
 
-    def calibration_draw(self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False):
+    def calibration_draw(self, screen=None, validate=False, bg_color=(255, 255, 255), hands_free=False, skip_pos_adjust=False, manual=None):
         """
         Run the full calibration routine on screen.
 
@@ -855,12 +855,27 @@ class Pupilio:
             bg_color (tuple): Background colour as RGB 0-255.
             hands_free (bool): When True, phases advance on timers rather than waiting
                 for participant input.
-            skip_face_previewing (bool): When True, do not draw the camera preview even
-                if ``config.face_previewing`` is enabled.
+            skip_pos_adjust (bool): When True, skip the head-position adjustment phase
+                and go straight to calibration.
+            manual (bool | None): Override ``config.manual_calibration`` for this call.
+                When ``None`` (default), falls back to ``config.manual_calibration``
+                without modifying ``config``. Mutually exclusive with ``hands_free=True``.
 
         Raises:
+            TypeError: If ``manual`` is not ``None``, ``bool``, or ``0``/``1``.
+            ValueError: If both ``hands_free`` and effective ``manual`` are enabled.
             RuntimeError: If ``screen`` is None and a Pygame window cannot be created.
         """
+        if manual is None:
+            effective_manual = bool(getattr(self.config, 'manual_calibration', False))
+        elif isinstance(manual, bool):
+            effective_manual = manual
+        elif isinstance(manual, int) and manual in (0, 1):
+            effective_manual = bool(manual)
+        else:
+            raise TypeError(f'manual must be None, bool, or 0/1, got {type(manual).__name__}')
+        if hands_free and effective_manual:
+            raise ValueError('Cannot enable both hands_free and manual calibration.')
         screen_type = ''
         if screen is None:
             try:
@@ -886,9 +901,11 @@ class Pupilio:
         ui = CalibrationUI(pupil_io=self, ui_backend=ui_backend)
         try:
             if not hands_free:
-                ui.draw(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust)
-            else:
+                ui.draw(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust, manual=effective_manual)
+            elif manual is None:
                 ui.draw_hands_free(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust)
+            else:
+                ui.draw(validate=validate, bg_color=bg_color, hands_free=True, skip_pos_adjust=skip_pos_adjust, manual=effective_manual)
         finally:
             try:
                 if self.get_sampling_status():

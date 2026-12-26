@@ -80,6 +80,8 @@ class ET_ReturnCode(IntEnum):
     ET_CALI_NEXT_POINT = 2  # Calibration ongoing, switch to next calibration point
     ET_INVALID_PATH = 3  # A supplied file or directory path is invalid
     ET_INVALID_PARAM = 4  # A supplied argument is out of range or malformed
+    ET_NOT_CALIBRATED = 5  # No completed calibration model is available to export
+    ET_BAD_CALI_DATA = 6  # Imported calibration data failed validation
     ET_ALREADY_SET = 8  # The requested value was already applied; not an error
     ET_FAILED = 9  # Operation failed
     ET_EXCEPTION = 10  # An exception was raised inside the native library

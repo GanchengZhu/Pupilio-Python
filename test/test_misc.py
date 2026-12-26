@@ -26,6 +26,8 @@ class TestEnums:
         assert ET_ReturnCode.ET_CALI_NEXT_POINT == 2
         assert ET_ReturnCode.ET_INVALID_PATH == 3
         assert ET_ReturnCode.ET_INVALID_PARAM == 4
+        assert ET_ReturnCode.ET_NOT_CALIBRATED == 5
+        assert ET_ReturnCode.ET_BAD_CALI_DATA == 6
         assert ET_ReturnCode.ET_FAILED == 9
         assert ET_ReturnCode.ET_EXCEPTION == 10
 
