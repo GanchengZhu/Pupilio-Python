@@ -58,7 +58,7 @@ jobs:
         pip install setuptools wheel
         pip install ${{ matrix.numpy-version }}
         pip install ${{ matrix.pygame-version }}
-        pip install ${{ matrix.psychopy-version }} || true
+        pip install ${{ matrix.psychopy-version }}
         pip install pytest opencv-python-headless Pillow
 
     - name: Run UI compatibility tests

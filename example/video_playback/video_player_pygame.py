@@ -371,6 +371,7 @@ if __name__ == '__main__':
 
     # ---- Initialize the tracker and create a session ----
     pi = Pupilio()
+    sampling_started = False
     try:
         # calibrate the tracker
         pi.create_session(session_name="video_viewing")
@@ -379,6 +380,10 @@ if __name__ == '__main__':
         # ---- Gaze cursor ----
         # Created once; positions are updated each frame from the tracker.
         gaze_cursor = GazeCursor(screen)
+
+        pi.start_sampling()
+        sampling_started = True
+        pygame.time.wait(100)
 
         # ---- Play each selected video ----
         for vid in video_list:
@@ -394,6 +399,9 @@ if __name__ == '__main__':
             if not keep_going:
                 break
     finally:
+        if sampling_started:
+            pi.stop_sampling()
+            pi.save_data(os.path.join(subj_folder, "video_viewing.csv"))
         # release the tracker instance
         pi.release()
 

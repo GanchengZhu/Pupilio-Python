@@ -213,6 +213,15 @@ class PsychoPyUIBackend(UIBackend):
         from psychopy import visual, event, hardware
         from .default_config import DefaultConfig
         config = config if config is not None else DefaultConfig()
+        if platform.system().lower() == 'windows':
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
         self.visual, self.event, self.hardware = (visual, event, hardware)
         self.mouse = event.Mouse(win=win)
         self.win_units = win.units
@@ -221,9 +230,10 @@ class PsychoPyUIBackend(UIBackend):
         self.rect_stim = visual.ShapeStim(win, vertices='rectangle', colorSpace='rgb255', units='pix', anchor='top-left', autoLog=False)
         self.rounded_rect_stim = visual.ShapeStim(win, vertices='rectangle', colorSpace='rgb255', units='pix', autoLog=False)
         self._rounded_rect_vert_cache = OrderedDict()
+        self._rounded_rect_stims = OrderedDict()
         self.image_cache, self.texture_cache, self.texture_src = ({}, {}, {})
         self.text_slots = OrderedDict()
-        self.desktop = Desktop()
+        self.desktop = Desktop(strict=not bool(getattr(config, 'simulation_mode', False)))
         self.viewport = self.desktop.viewport(win)
         self.pacer = FramePacer(getattr(config, 'render_fps', 60))
         self.target_path = str(Path(config.cali_target_img).resolve())
@@ -246,9 +256,10 @@ class PsychoPyUIBackend(UIBackend):
         opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
         self.circle_stim.pos = self.pixel_to_psychopy_coordinate(x, y)
         self.circle_stim.size = (2 * radius, 2 * radius)
-        self.circle_stim.opacity = opacity
+        # Set colors BEFORE opacity: PsychoPy resets Color.alpha to 1.0 on color assignment.
         self.circle_stim.lineColor = rgb if line_width > 0 else None
         self.circle_stim.fillColor = rgb if line_width == 0 else None
+        self.circle_stim.opacity = opacity
         self.circle_stim.lineWidth = max(1, line_width)
         self.circle_stim.draw()
 
@@ -302,9 +313,9 @@ class PsychoPyUIBackend(UIBackend):
         opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
         self.rect_stim.pos = self.pixel_to_psychopy_coordinate(rect[0], rect[1])
         self.rect_stim.size = rect[2:]
-        self.rect_stim.opacity = opacity
         self.rect_stim.lineColor = rgb if line_width > 0 else None
         self.rect_stim.fillColor = rgb if line_width == 0 else None
+        self.rect_stim.opacity = opacity
         self.rect_stim.lineWidth = max(1, line_width)
         self.rect_stim.draw()
 
@@ -339,36 +350,82 @@ class PsychoPyUIBackend(UIBackend):
             self._rounded_rect_vert_cache.popitem(last=False)
         return verts
 
+    def _get_rounded_rect_stim(self, w, h, radius):
+        """Cache a ShapeStim per (w, h, r) so repeated frames avoid per-frame GLU re-triangulation."""
+        w_f = max(1.0, float(w))
+        h_f = max(1.0, float(h))
+        r_f = max(0.0, min(float(radius), w_f / 2.0, h_f / 2.0))
+        key = (round(w_f, 1), round(h_f, 1), round(r_f, 1))
+        cache = getattr(self, '_rounded_rect_stims', None)
+        visual_mod = getattr(self, 'visual', None)
+        if cache is None or visual_mod is None:
+            verts = self._get_rounded_rect_vertices(w_f, h_f, r_f)
+            self.rounded_rect_stim.vertices = verts
+            return self.rounded_rect_stim
+        stim = cache.get(key)
+        if stim is None:
+            verts = self._get_rounded_rect_vertices(w_f, h_f, r_f)
+            stim = visual_mod.ShapeStim(self.win, vertices=verts, colorSpace='rgb255', units='pix', autoLog=False)
+            cache[key] = stim
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+        return stim
+
     def draw_rounded_rect(self, rect, color, radius=0, line_width=0):
         x, y, w, h = rect
         if w <= 0 or h <= 0:
             return
         rgb = tuple(color[:3])
         opacity = float(color[3]) / 255.0 if len(color) >= 4 else 1.0
-        verts = self._get_rounded_rect_vertices(w, h, radius)
-        self.rounded_rect_stim.vertices = verts
-        self.rounded_rect_stim.pos = self.pixel_to_psychopy_coordinate(x + w / 2.0, y + h / 2.0)
-        self.rounded_rect_stim.opacity = opacity
-        self.rounded_rect_stim.lineColor = rgb if line_width > 0 else None
-        self.rounded_rect_stim.fillColor = rgb if line_width == 0 else None
-        self.rounded_rect_stim.lineWidth = max(1, line_width)
-        self.rounded_rect_stim.draw()
+        stim = self._get_rounded_rect_stim(w, h, radius)
+        stim.pos = self.pixel_to_psychopy_coordinate(x + w / 2.0, y + h / 2.0)
+        stim.lineColor = rgb if line_width > 0 else None
+        stim.fillColor = rgb if line_width == 0 else None
+        stim.opacity = opacity
+        stim.lineWidth = max(1, line_width)
+        stim.draw()
 
     def draw_text(self, text, font_name, font_size, text_color, rect, align='center'):
         wrap_width = min(960, max(1, rect[2]))
-        # Exclude dynamic (x, y) position from cache key so moving text
-        # (e.g., head-adjustment guidance following face position) reuses the
-        # cached TextStim instead of allocating a new GL texture every frame.
-        key = (text, font_name, font_size, tuple(text_color), wrap_width, align)
+        # Reuse a single TextStim slot for dynamic numeric distance readouts
+        # (e.g. "58.4 cm" or "60 cm  (50-70 cm)") so live readings never thrash
+        # the TextStim LRU cache.
+        is_dynamic_cm = False
+        if isinstance(text, str):
+            if text.endswith(' cm') and len(text) <= 10 and (
+                text == '-- cm' or ('.' in text[:-3] and text[:-3].replace('.', '', 1).isdigit())
+            ):
+                is_dynamic_cm = True
+            elif text.endswith('(50-70 cm)') and ' cm' in text and len(text) <= 24:
+                is_dynamic_cm = True
+        if is_dynamic_cm:
+            key = ('__DYNAMIC_CM__', font_name, font_size, wrap_width, align)
+        else:
+            # Exclude dynamic (x, y) position from cache key so moving text
+            # (e.g., head-adjustment guidance following face position) reuses the
+            # cached TextStim instead of allocating a new GL texture every frame.
+            key = (text, font_name, font_size, tuple(text_color), wrap_width, align)
         stim = self.text_slots.get(key)
         if stim is None:
             left = align in ('left', 'left-top')
             stim = self.visual.TextStim(self.win, text=text, font=font_name, height=font_size, color=text_color, colorSpace='rgb255', units='pix', wrapWidth=wrap_width, anchorHoriz='left' if left else align, anchorVert='top' if align == 'left-top' else 'center', alignText='left' if left else align)
+            stim._cached_text = text
+            stim._cached_color = tuple(text_color)
             self.text_slots[key] = stim
             if len(self.text_slots) > self.MAX_TEXT_CACHE:
                 self.text_slots.popitem(last=False)
         else:
             self.text_slots.move_to_end(key)
+            if is_dynamic_cm:
+                if getattr(stim, '_cached_text', None) != text:
+                    stim.text = text
+                    stim._cached_text = text
+                col_tuple = tuple(text_color)
+                if getattr(stim, '_cached_color', None) != col_tuple:
+                    stim.color = col_tuple
+                    stim._cached_color = col_tuple
         x = rect[0] if align in ('left', 'left-top') else rect[0] + rect[2] if align == 'right' else rect[0] + rect[2] / 2
         y = rect[1] if align == 'left-top' else rect[1] + rect[3] / 2
         stim.pos = self.pixel_to_psychopy_coordinate(x, y)
@@ -436,7 +493,12 @@ class PsychoPyUIBackend(UIBackend):
     def clear_events(self):
         self.event.clearEvents()
         self.mouse.clickReset()
-        self._last_mouse_pressed = [0, 0, 0]
+        # Sync held mouse state instead of resetting to [0, 0, 0] so a finger still
+        # resting on the mouse button cannot emit a synthetic rising edge next frame.
+        try:
+            self._last_mouse_pressed = list(self.mouse.getPressed())
+        except Exception:
+            self._last_mouse_pressed = [0, 0, 0]
         try:
             dm = self.hardware.DeviceManager()
             io_server = getattr(dm, 'ioServer', None)
@@ -489,6 +551,7 @@ class PyGameUIBackend(UIBackend):
         self._image_cache = {}
         self._scaled_image_cache = OrderedDict()
         self._rounded_rect_cache = OrderedDict()
+        self._circle_cache = OrderedDict()
         self._texture_cache = {}
         self._texture_src = {}
         self._font_cache = {}
@@ -506,29 +569,44 @@ class PyGameUIBackend(UIBackend):
 
     def draw_circle(self, x, y, radius, color, line_width=0):
         cx, cy, r = int(round(x)), int(round(y)), int(round(radius))
-        if r <= 0:
+        if r <= 0 or r >= 30000:
             return
+        lw = int(line_width)
         has_alpha = len(color) >= 4 and int(color[3]) < 255
-        if has_alpha:
-            pad = max(2, int(line_width) + 2)
-            side = (r + pad) * 2
-            surf = self.pygame.Surface((side, side), self.pygame.SRCALPHA)
+        if has_alpha and r <= 2048:
+            # 2x supersampled pygame.draw.circle avoids SDL gfxdraw alpha-squaring
+            # (a^2/255) and double-blended rim artifacts on SRCALPHA surfaces.
             rgba = (int(color[0]), int(color[1]), int(color[2]), int(color[3]))
-            surf.fill((rgba[0], rgba[1], rgba[2], 0))
-            center = r + pad
-            if line_width == 0 and self._gfxdraw is not None:
-                self._gfxdraw.filled_circle(surf, center, center, r, rgba)
-                self._gfxdraw.aacircle(surf, center, center, r, rgba)
+            pad = max(2, lw + 2)
+            side = (r + pad) * 2
+            cache_key = (r, lw, rgba)
+            smooth = self._circle_cache.get(cache_key)
+            if smooth is None:
+                scale = 2
+                surf = self.pygame.Surface((side * scale, side * scale), self.pygame.SRCALPHA)
+                surf.fill((rgba[0], rgba[1], rgba[2], 0))
+                center_hi = (r + pad) * scale
+                self.pygame.draw.circle(
+                    surf,
+                    rgba,
+                    (center_hi, center_hi),
+                    r * scale,
+                    width=lw * scale if lw > 0 else 0,
+                )
+                smooth = self.pygame.transform.smoothscale(surf, (side, side))
+                self._circle_cache[cache_key] = smooth
+                if len(self._circle_cache) > 64:
+                    self._circle_cache.popitem(last=False)
             else:
-                self.pygame.draw.circle(surf, rgba, (center, center), r, int(line_width))
-            self.win.blit(surf, (cx - center, cy - center))
+                self._circle_cache.move_to_end(cache_key)
+            self.win.blit(smooth, (cx - (r + pad), cy - (r + pad)))
             return
         rgb = (int(color[0]), int(color[1]), int(color[2]))
-        if line_width == 0 and self._gfxdraw is not None and -30000 < cx < 30000 and -30000 < cy < 30000:
+        if lw == 0 and self._gfxdraw is not None and r < 30000 and -30000 < cx < 30000 and -30000 < cy < 30000:
             self._gfxdraw.filled_circle(self.win, cx, cy, r, rgb)
             self._gfxdraw.aacircle(self.win, cx, cy, r, rgb)
         else:
-            self.pygame.draw.circle(self.win, rgb, (cx, cy), r, int(line_width))
+            self.pygame.draw.circle(self.win, rgb, (cx, cy), r, lw)
 
     def draw_line(self, sx, sy, ex, ey, color, line_width):
         self.pygame.draw.line(self.win, tuple(color[:3]), (sx, sy), (ex, ey), int(line_width))
@@ -681,6 +759,7 @@ class PyGameUIBackend(UIBackend):
         return None
 
     def clear_events(self):
+        self.pygame.event.pump()
         self.pygame.event.clear()
 
     def set_mouse_visible(self, visible):

@@ -53,6 +53,25 @@ class TestLSLChannelSpecifications:
         assert FULL_GAZE_CHANNELS[28]["label"] == "bino_gaze_x"
         assert FULL_GAZE_CHANNELS[38]["label"] == "trigger"
 
+    def test_visual_angles_in_degrees_and_validity_flags_enum(self):
+        # Regression test (P1): visual angles from DeepGaze are degrees (not radians),
+        # and validity flags are three-state (-1, 0, 1) enums (not binary).
+        angle_units = {
+            ch["label"]: ch["unit"]
+            for ch in FULL_GAZE_CHANNELS
+            if "visual_angle" in ch["label"]
+        }
+        assert angle_units == {
+            "left_visual_angle_theta": "degrees",
+            "left_visual_angle_phi": "degrees",
+            "right_visual_angle_theta": "degrees",
+            "right_visual_angle_phi": "degrees",
+        }
+        for spec in (STANDARD_GAZE_CHANNELS, FULL_GAZE_CHANNELS):
+            for ch in spec:
+                if ch["label"].endswith("_valid"):
+                    assert ch["unit"] == "enum"
+
 
 class TestClockSync:
     def test_clock_sync_monotonicity_and_offset_nanoseconds(self):
@@ -306,4 +325,12 @@ class TestLSLManagerLifecycle:
         assert manager.is_running is True
         manager.stop()
         assert manager.is_running is False
+
+    def test_start_and_stop_clear_stale_triggers(self, manager):
+        manager.push_trigger(99)
+        manager.start()
+        assert manager.consume_active_trigger() == 0
+        manager.push_trigger(77)
+        manager.stop()
+        assert manager.consume_active_trigger() == 0
 

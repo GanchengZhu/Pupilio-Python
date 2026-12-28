@@ -131,8 +131,8 @@ class VideoPlayer(object):
         """
 
         self.pi.stop_sampling()  # stop sampling
+        self.save_sample(video_file, data_folder)  # save the sample data BEFORE releasing tracker
         self.pi.release()  # release the tracker object
-        self.save_sample(video_file, data_folder)  # save the sample data to file
         core.quit()  # quit psychopy
         sys.exit()  # terminate the python session
 

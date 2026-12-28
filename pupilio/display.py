@@ -90,7 +90,8 @@ else:
 
 class Desktop:
 
-    def __init__(self):
+    def __init__(self, strict=True):
+        self.strict = bool(strict)
         self.api = ctypes.WinDLL('user32', use_last_error=True)
         bindings = [('GetClientRect', [w.HWND, ctypes.POINTER(w.RECT)], w.BOOL), ('ClientToScreen', [w.HWND, ctypes.POINTER(w.POINT)], w.BOOL), ('MonitorFromPoint', [w.POINT, w.DWORD], w.HANDLE), ('MonitorFromWindow', [w.HWND, w.DWORD], w.HANDLE), ('GetMonitorInfoW', [w.HANDLE, ctypes.POINTER(MONITORINFO)], w.BOOL), ('AdjustWindowRectEx', [ctypes.POINTER(w.RECT), w.DWORD, w.BOOL, w.DWORD], w.BOOL), ('SetWindowPos', [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT], w.BOOL)]
         for name, args, result in bindings:
@@ -102,7 +103,7 @@ class Desktop:
         self.info = self.monitor_info(self.primary)
         rect = self.info.rcMonitor
         self.screen_size = (rect.right - rect.left, rect.bottom - rect.top)
-        if (rect.left, rect.top) != (0, 0) or self.screen_size != (1920, 1080):
+        if self.strict and ((rect.left, rect.top) != (0, 0) or self.screen_size != (1920, 1080)):
             raise RuntimeError('This native SDK profile requires the primary panel at 1920x1080')
 
     def monitor_info(self, monitor):
@@ -121,13 +122,16 @@ class Desktop:
         rect, origin = (w.RECT(), w.POINT(0, 0))
         if not (self.api.GetClientRect(hwnd, ctypes.byref(rect)) and self.api.ClientToScreen(hwnd, ctypes.byref(origin))):
             raise ctypes.WinError(ctypes.get_last_error())
-        if self.api.MonitorFromWindow(hwnd, 2) != self.primary:
+        if self.strict and self.api.MonitorFromWindow(hwnd, 2) != self.primary:
             raise RuntimeError('Keep the experiment on the primary eye-tracker panel')
         width, height = (rect.right, rect.bottom)
-        if tuple(map(int, win.size)) != (width, height):
+        if self.strict and tuple(map(int, win.size)) != (width, height):
             raise RuntimeError('PsychoPy/client pixels differ; check display DPI and resolution')
-        if not getattr(win, 'fullscr', False) or (origin.x, origin.y, width, height) != (0, 0, 1920, 1080):
+        if self.strict and (not getattr(win, 'fullscr', False) or (origin.x, origin.y, width, height) != (0, 0, 1920, 1080)):
             raise RuntimeError('The clean task requires fullscreen 1920x1080 on the primary panel')
+        if not self.strict:
+            win_w, win_h = map(int, win.size)
+            return Viewport(0, 0, win_w, win_h, win_w, win_h)
         return Viewport(0, 0, width, height, *self.screen_size)
 
 def setup_process_dpi():

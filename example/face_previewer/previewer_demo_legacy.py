@@ -41,7 +41,7 @@ import time
 import cv2
 import numpy as np
 import pupilio
-from pupilio import Pupilio, ET_ReturnCode
+from pupilio import Pupilio, ET_ReturnCode, CameraMode
 
 
 class PreviewThread(threading.Thread):
@@ -50,11 +50,16 @@ class PreviewThread(threading.Thread):
         self._pupil_io = pupil_io
         self._is_running = True
         self.daemon = True
-        self.IMG_HEIGHT, self.IMG_WIDTH = 1024, 1280
+        if pupil_io.camera_mode == CameraMode.CAMERA_MODE_SYNC_200:
+            left_h, left_w = 1024, 1280
+            right_h, right_w = 1024, 1280
+        else:
+            left_h, left_w = pupil_io.LEFT_IMG_HEIGHT, pupil_io.LEFT_IMG_WIDTH
+            right_h, right_w = pupil_io.RIGHT_IMG_HEIGHT, pupil_io.RIGHT_IMG_WIDTH
 
-        # preview retrieving
-        self._preview_img_1 = np.zeros((self.IMG_HEIGHT, self.IMG_WIDTH), dtype=np.uint8)
-        self._preview_img_2 = np.zeros((self.IMG_HEIGHT, self.IMG_WIDTH), dtype=np.uint8)
+        # preview retrieving (sized from active camera mode / ROI to prevent buffer over-read)
+        self._preview_img_1 = np.zeros((left_h, left_w), dtype=np.uint8)
+        self._preview_img_2 = np.zeros((right_h, right_w), dtype=np.uint8)
         self._eye_rects = np.zeros(4 * 4, dtype=np.float32)  # eye bounds
         self._pupil_centers = np.zeros(4 * 2, dtype=np.float32)  # pupil center
         self._glint_centers = np.zeros(4 * 2, dtype=np.float32)  # CR center

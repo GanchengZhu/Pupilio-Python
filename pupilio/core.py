@@ -116,6 +116,7 @@ class Pupilio:
         self.left_roi = None
         self.right_roi = None
         self._is_initialized = False
+        self._session_created = False
         self._session_name = ''
         self._et_native_lib.pupil_io_set_look_ahead.restype = ctypes.c_int
         self._et_native_lib.pupil_io_init.restype = ctypes.c_int
@@ -283,35 +284,42 @@ class Pupilio:
                     raise
             logger.info(f'[PupilioET] System initialized successfully at {self.config.sampling_rate} Hz')
         except Exception as exc:
+            if self._is_initialized:
+                try:
+                    self._et_native_lib.pupil_io_release()
+                except Exception:
+                    logger.debug('[PupilioET] Failed to release tracker after init error.', exc_info=True)
+                self._is_initialized = False
             logger.error(f'[PupilioET] Initialization error: {exc}')
             raise
-        self.LEFT_IMG_WIDTH: int = int(self.left_roi[2])
-        self.LEFT_IMG_HEIGHT: int = int(self.left_roi[3])
-        self.RIGHT_IMG_WIDTH: int = int(self.right_roi[2])
-        self.RIGHT_IMG_HEIGHT: int = int(self.right_roi[3])
-        self._face_pos = np.zeros(3, dtype=np.float32)
-        self._pt = np.zeros(11, dtype=np.float32)
-        self._pt_l = np.zeros(14, dtype=np.float32)
-        self._pt_r = np.zeros(14, dtype=np.float32)
-        self._pt_bino = np.zeros(10, dtype=np.float32)
-        self._pt_full = np.zeros(38, dtype=np.float32)
-        self._previewer_thread = None
-        self._online_event_detection = None
-        avatar_path = Path(__file__).parent / 'asset' / 'smiling-face.png'
-        self.face_avatar_raw = cv2.imread(str(avatar_path), cv2.IMREAD_UNCHANGED)
-        self._lsl_manager = None
-        if getattr(self.config, 'enable_lsl', False):
-            try:
+        try:
+            self.LEFT_IMG_WIDTH: int = int(self.left_roi[2])
+            self.LEFT_IMG_HEIGHT: int = int(self.left_roi[3])
+            self.RIGHT_IMG_WIDTH: int = int(self.right_roi[2])
+            self.RIGHT_IMG_HEIGHT: int = int(self.right_roi[3])
+            self._face_pos = np.zeros(3, dtype=np.float32)
+            self._pt = np.zeros(11, dtype=np.float32)
+            self._pt_l = np.zeros(14, dtype=np.float32)
+            self._pt_r = np.zeros(14, dtype=np.float32)
+            self._pt_bino = np.zeros(10, dtype=np.float32)
+            self._pt_full = np.zeros(38, dtype=np.float32)
+            self._previewer_thread = None
+            self._online_event_detection = None
+            avatar_path = Path(__file__).parent / 'asset' / 'smiling-face.png'
+            self.face_avatar_raw = cv2.imread(str(avatar_path), cv2.IMREAD_UNCHANGED)
+            self._lsl_manager = None
+            if getattr(self.config, 'enable_lsl', False):
                 from .lsl import LSLManager
                 self._lsl_manager = LSLManager(pupil_io=self, gaze_stream_name=self.config.lsl_gaze_stream_name, marker_stream_name=self.config.lsl_marker_stream_name, stream_mode=self.config.lsl_stream_mode)
-            except Exception:
-                if self._is_initialized:
-                    try:
-                        self._et_native_lib.pupil_io_release()
-                    except Exception:
-                        logger.debug('[PupilioET] Failed to release tracker after LSL init error.', exc_info=True)
-                    self._is_initialized = False
-                raise
+        except Exception:
+            if self._is_initialized:
+                try:
+                    self._et_native_lib.pupil_io_release()
+                except Exception:
+                    logger.debug('[PupilioET] Failed to release tracker after post-init error.', exc_info=True)
+                self._is_initialized = False
+            self._close_dll_dir_handle()
+            raise
 
     def _apply_native_config(self) -> None:
         """Apply all pre-init configuration parameters to the native tracker."""
@@ -533,6 +541,7 @@ class Pupilio:
         if res != ET_ReturnCode.ET_SUCCESS.value:
             raise RuntimeError(f'pupil_io_create_session failed with code {res}.')
         self._session_name = candidate_name
+        self._session_created = True
         return res
 
     def save_data(self, path) -> int:
@@ -604,6 +613,10 @@ class Pupilio:
         status_pointer = ctypes.byref(status)
         res = self._et_native_lib.pupil_io_sampling_status(status_pointer)
         if res != ET_ReturnCode.ET_SUCCESS.value:
+            # Native returns ET_FAILED (9) when no session exists yet (e.g. during
+            # calibration before create_session); avoid 60 Hz WARNING spam in that case.
+            if res == ET_ReturnCode.ET_FAILED.value and not getattr(self, '_session_created', False):
+                return False
             logger.warning(f'pupil_io_sampling_status returned code {res}; assuming not sampling.')
             return False
         return status.value
@@ -707,16 +720,28 @@ class Pupilio:
             status = self._et_native_lib.pupil_io_est_full(self._pt_full, ctypes.byref(timestamp))
             return (status, self._pt_full.copy(), timestamp.value)
 
+    def _close_dll_dir_handle(self) -> None:
+        handle = getattr(self, '_dll_dir_handle', None)
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                logger.debug('Failed to close DLL directory handle.', exc_info=True)
+            self._dll_dir_handle = None
+
     def release(self) -> int:
         """
         Shut down the tracker and free the resources held by the native library.
 
-        Call this once at the end of an experiment. The instance must not be used
-        afterwards.
+        Idempotent: calling ``release()`` more than once is safe and returns
+        ``ET_SUCCESS``.
 
         Returns:
             int: An :class:`ET_ReturnCode` value; ``ET_SUCCESS`` on success.
         """
+        if not self._is_initialized:
+            self._close_dll_dir_handle()
+            return ET_ReturnCode.ET_SUCCESS.value
         try:
             self.stop_sampling()
         except Exception:
@@ -724,12 +749,21 @@ class Pupilio:
         if self._lsl_manager:
             try:
                 self._lsl_manager.stop()
+                if self._lsl_manager.is_running and self._lsl_manager.worker_thread is not None:
+                    self._lsl_manager.worker_thread.join(timeout=2.0)
             except Exception:
                 logger.exception('LSL manager failed to stop during release.')
-            if not self._lsl_manager.is_running:
-                self._lsl_manager = None
+            if self._lsl_manager.is_running:
+                logger.error(
+                    'LSL worker thread is still alive after stop timeout; '
+                    'aborting native pupil_io_release() to prevent use-after-free.'
+                )
+                return ET_ReturnCode.ET_FAILED.value
+            self._lsl_manager = None
         res = self._et_native_lib.pupil_io_release()
         self._is_initialized = False
+        self._session_created = False
+        self._close_dll_dir_handle()
         return res
 
     def set_trigger(self, trigger: int) -> int:
@@ -782,7 +816,12 @@ class Pupilio:
             try:
                 self._lsl_manager.stop()
             except Exception:
-                logger.exception('Failed to stop existing LSL manager; recreating it.')
+                logger.exception('Failed to stop existing LSL manager.')
+            if self._lsl_manager.is_running:
+                raise RuntimeError(
+                    'Previous LSL streaming worker is still running and could not be stopped; '
+                    'refusing to spawn a duplicate LSL stream.'
+                )
         self._lsl_manager = LSLManager(pupil_io=self, gaze_stream_name=self.config.lsl_gaze_stream_name, marker_stream_name=self.config.lsl_marker_stream_name, stream_mode=self.config.lsl_stream_mode)
         self._lsl_manager.start()
 
@@ -808,6 +847,11 @@ class Pupilio:
     def is_initialized(self) -> bool:
         """True once the tracker has been successfully initialized."""
         return self._is_initialized
+
+    @property
+    def cali_param_loaded(self) -> bool:
+        """True when a serialized calibration parameter blob is currently active."""
+        return self._cali_param_loaded
 
     @property
     def lsl_manager(self):
@@ -877,6 +921,7 @@ class Pupilio:
         if hands_free and effective_manual:
             raise ValueError('Cannot enable both hands_free and manual calibration.')
         screen_type = ''
+        created_pygame_screen = False
         if screen is None:
             try:
                 import pygame
@@ -884,6 +929,7 @@ class Pupilio:
                 scn_width, scn_height = (1920, 1080)
                 screen = pygame.display.set_mode((scn_width, scn_height), pygame.FULLSCREEN | pygame.HWSURFACE)
                 screen_type = 'pygame'
+                created_pygame_screen = True
             except Exception as e:
                 logger.error(f'Cannot fallback to pygame screen creation: {e}')
                 raise RuntimeError("pygame screen can't be created.")
@@ -891,15 +937,15 @@ class Pupilio:
             screen_type = 'pygame'
         else:
             screen_type = 'psychopy'
-        if screen_type == 'pygame':
-            from .ui_backend import PyGameUIBackend
-            ui_backend = PyGameUIBackend(screen, config=self.config)
-        else:
-            from .ui_backend import PsychoPyUIBackend
-            ui_backend = PsychoPyUIBackend(screen, config=self.config)
-        from .cali_graphics import CalibrationUI
-        ui = CalibrationUI(pupil_io=self, ui_backend=ui_backend)
         try:
+            if screen_type == 'pygame':
+                from .ui_backend import PyGameUIBackend
+                ui_backend = PyGameUIBackend(screen, config=self.config)
+            else:
+                from .ui_backend import PsychoPyUIBackend
+                ui_backend = PsychoPyUIBackend(screen, config=self.config)
+            from .cali_graphics import CalibrationUI
+            ui = CalibrationUI(pupil_io=self, ui_backend=ui_backend)
             if not hands_free:
                 ui.draw(validate=validate, bg_color=bg_color, skip_pos_adjust=skip_pos_adjust, manual=effective_manual)
             elif manual is None:
@@ -913,6 +959,12 @@ class Pupilio:
                     self.stop_sampling()
             except Exception as exc:
                 logger.warning(f'[PupilioET] Failed to stop leftover sampling: {exc}')
+            if created_pygame_screen:
+                try:
+                    import pygame
+                    pygame.display.quit()
+                except Exception:
+                    logger.debug('[PupilioET] Failed to close auto-created pygame display.', exc_info=True)
 
     @deprecated('1.1.2')
     def subscribe_sample(self, subscriber_func: Callable, args=(), kwargs=None):
@@ -988,7 +1040,8 @@ class Pupilio:
         IMG_HEIGHT, IMG_WIDTH = (1024, 1280)
         _left_img = cv2.cvtColor(left_img, cv2.COLOR_GRAY2BGR)
         _right_img = cv2.cvtColor(right_img, cv2.COLOR_GRAY2BGR)
-        FRAME_WARNING = (255, 0, 0)
+        # OpenCV uses BGR channel order: (0, 0, 255) is red, (0, 255, 0) is green
+        FRAME_WARNING = (0, 0, 255)
         FRAME_SUCCESS = (0, 255, 0)
         FRAME_WIDTH = 8
         imgs = [_left_img, _right_img]
@@ -1009,26 +1062,34 @@ class Pupilio:
             patches = []
             img_h, img_w, _ = img.shape
             for patch_idx, rect in enumerate(rects[img_idx]):
+                if not np.all(np.isfinite(rect)):
+                    if patch_mask_index != patch_idx:
+                        frame_colors[img_idx] = FRAME_WARNING
+                    patches.append(None)
+                    continue
                 x1, y1, w, h = map(int, rect)
                 x2, y2 = (x1 + w, y1 + h)
                 if x1 < 0 or y1 < 0 or x2 > img_w or (y2 > img_h) or (x1 > x2) or (y1 > y2):
-                    frame_colors[img_idx] = FRAME_WARNING
+                    if patch_mask_index != patch_idx:
+                        frame_colors[img_idx] = FRAME_WARNING
                     patches.append(None)
                     continue
                 if w == 0 or h == 0:
+                    if patch_mask_index != patch_idx:
+                        frame_colors[img_idx] = FRAME_WARNING
                     patch = img[0:min(96, img_h), 0:min(96, img_w)].copy()
                 else:
                     patch = img[y1:y2, x1:x2].copy()
                 pupil_x, pupil_y = pupil_center_list[img_idx][patch_idx]
                 glint_x, glint_y = glint_center_list[img_idx][patch_idx]
-                if not (x1 <= pupil_x < x2 and y1 <= pupil_y < y2):
-                    if not patch_mask_index == patch_idx:
+                if not (np.isfinite(pupil_x) and np.isfinite(pupil_y) and x1 <= pupil_x < x2 and y1 <= pupil_y < y2):
+                    if patch_mask_index != patch_idx:
                         frame_colors[img_idx] = FRAME_WARNING
                     pupil_x, pupil_y = (None, None)
                 else:
                     pupil_x, pupil_y = (int(pupil_x - x1), int(pupil_y - y1))
-                if not (x1 <= glint_x < x2 and y1 <= glint_y < y2):
-                    if not patch_mask_index == patch_idx:
+                if not (np.isfinite(glint_x) and np.isfinite(glint_y) and x1 <= glint_x < x2 and y1 <= glint_y < y2):
+                    if patch_mask_index != patch_idx:
                         frame_colors[img_idx] = FRAME_WARNING
                     glint_x, glint_y = (None, None)
                 else:
@@ -1124,7 +1185,10 @@ class Pupilio:
         Returns:
             int: An :class:`ET_ReturnCode` value; ``ET_SUCCESS`` on success.
         """
-        return self._et_native_lib.pupil_io_recalibrate()
+        ret = self._et_native_lib.pupil_io_recalibrate()
+        if ret == ET_ReturnCode.ET_SUCCESS.value:
+            self._cali_param_loaded = False
+        return ret
 
     def _recalibration(self) -> int:
         """
@@ -1217,7 +1281,7 @@ class Pupilio:
         tracker. Returns the native return code.
 
         Args:
-            mode (int): A CalibrationMode value.
+            mode (int): A CalibrationMode value (0, 2, 5, 9; deprecated 4 maps to 5).
             points (np.ndarray, optional): 1-D float32 array of calibration point
                 coordinates, length 2*N. If None, a correctly sized zero array is
                 allocated for the given mode.
@@ -1225,16 +1289,29 @@ class Pupilio:
         Returns:
             int: An ET_ReturnCode value; ET_SUCCESS on success.
         """
+        if isinstance(mode, bool):
+            raise TypeError('Calibration mode must not be a bool.')
         mode_int = int(mode)
-        if mode_int == CalibrationMode.NO_CALI:
+        if mode_int == int(CalibrationMode.FOUR_POINTS):
+            import warnings
+            warnings.warn(
+                '4-point calibration is deprecated. Using 5-point calibration instead.',
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            mode_int = int(CalibrationMode.FIVE_POINTS)
+        if mode_int == int(CalibrationMode.NO_CALI):
             expected_len = 2 * 2
-        elif mode_int in (CalibrationMode.TWO_POINTS, CalibrationMode.FOUR_POINTS,
-                          CalibrationMode.FIVE_POINTS, CalibrationMode.NINE_POINTS):
-            expected_len = 2 * mode_int
-        elif mode_int > 0:
+        elif mode_int in (
+            int(CalibrationMode.TWO_POINTS),
+            int(CalibrationMode.FIVE_POINTS),
+            int(CalibrationMode.NINE_POINTS),
+        ):
             expected_len = 2 * mode_int
         else:
-            raise ValueError(f'Unsupported calibration mode: {mode}')
+            raise ValueError(
+                f'Unsupported calibration mode: {mode}. Must be 0, 2, 5, or 9 (4 is deprecated -> 5).'
+            )
 
         if points is None:
             points = np.zeros(expected_len, dtype=np.float32)
@@ -1249,7 +1326,7 @@ class Pupilio:
         if ret != ET_ReturnCode.ET_SUCCESS.value:
             logger.warning(f'pupil_io_set_cali_mode({mode_int}) returned {ret}')
             return ret
-        self.config.cali_mode = mode
+        self.config.cali_mode = mode_int
         self.calibration_points = np.reshape(points[:expected_len], (-1, 2))
         logger.info(f'Calibration mode set to {mode_int} (no reinit).')
         return ret

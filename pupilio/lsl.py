@@ -61,15 +61,15 @@ logger = logging.getLogger(__name__)
 STANDARD_GAZE_CHANNELS: List[dict] = [
     {"label": "bino_gaze_x", "eye": "both", "type": "GazePosition", "unit": "pixels"},
     {"label": "bino_gaze_y", "eye": "both", "type": "GazePosition", "unit": "pixels"},
-    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "binary"},
+    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "enum"},
     {"label": "left_gaze_x", "eye": "left", "type": "GazePosition", "unit": "pixels"},
     {"label": "left_gaze_y", "eye": "left", "type": "GazePosition", "unit": "pixels"},
     {"label": "left_pupil_dia", "eye": "left", "type": "PupilDiameter", "unit": "mm"},
-    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "binary"},
+    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "enum"},
     {"label": "right_gaze_x", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_gaze_y", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_pupil_dia", "eye": "right", "type": "PupilDiameter", "unit": "mm"},
-    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "binary"},
+    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "enum"},
     {"label": "trigger", "eye": "none", "type": "TriggerCode", "unit": "integer"},
 ]
 
@@ -82,14 +82,14 @@ FULL_GAZE_CHANNELS: List[dict] = [
     {"label": "left_pupil_pos_x", "eye": "left", "type": "PupilPosition", "unit": "mm"},
     {"label": "left_pupil_pos_y", "eye": "left", "type": "PupilPosition", "unit": "mm"},
     {"label": "left_pupil_pos_z", "eye": "left", "type": "PupilPosition", "unit": "mm"},
-    {"label": "left_visual_angle_theta", "eye": "left", "type": "VisualAngle", "unit": "radians"},
-    {"label": "left_visual_angle_phi", "eye": "left", "type": "VisualAngle", "unit": "radians"},
+    {"label": "left_visual_angle_theta", "eye": "left", "type": "VisualAngle", "unit": "degrees"},
+    {"label": "left_visual_angle_phi", "eye": "left", "type": "VisualAngle", "unit": "degrees"},
     {"label": "left_visual_vector_x", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_visual_vector_y", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_visual_vector_z", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_pix_per_degree_x", "eye": "left", "type": "Resolution", "unit": "pixels/deg"},
     {"label": "left_pix_per_degree_y", "eye": "left", "type": "Resolution", "unit": "pixels/deg"},
-    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "binary"},
+    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "enum"},
     # Right eye (14)
     {"label": "right_gaze_x", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_gaze_y", "eye": "right", "type": "GazePosition", "unit": "pixels"},
@@ -97,18 +97,18 @@ FULL_GAZE_CHANNELS: List[dict] = [
     {"label": "right_pupil_pos_x", "eye": "right", "type": "PupilPosition", "unit": "mm"},
     {"label": "right_pupil_pos_y", "eye": "right", "type": "PupilPosition", "unit": "mm"},
     {"label": "right_pupil_pos_z", "eye": "right", "type": "PupilPosition", "unit": "mm"},
-    {"label": "right_visual_angle_theta", "eye": "right", "type": "VisualAngle", "unit": "radians"},
-    {"label": "right_visual_angle_phi", "eye": "right", "type": "VisualAngle", "unit": "radians"},
+    {"label": "right_visual_angle_theta", "eye": "right", "type": "VisualAngle", "unit": "degrees"},
+    {"label": "right_visual_angle_phi", "eye": "right", "type": "VisualAngle", "unit": "degrees"},
     {"label": "right_visual_vector_x", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_visual_vector_y", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_visual_vector_z", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_pix_per_degree_x", "eye": "right", "type": "Resolution", "unit": "pixels/deg"},
     {"label": "right_pix_per_degree_y", "eye": "right", "type": "Resolution", "unit": "pixels/deg"},
-    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "binary"},
+    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "enum"},
     # Binocular fused (10)
     {"label": "bino_gaze_x", "eye": "both", "type": "GazePosition", "unit": "pixels"},
     {"label": "bino_gaze_y", "eye": "both", "type": "GazePosition", "unit": "pixels"},
-    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "binary"},
+    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "enum"},
     {"label": "bino_reserved_3", "eye": "both", "type": "Reserved", "unit": "unknown"},
     {"label": "bino_reserved_4", "eye": "both", "type": "Reserved", "unit": "unknown"},
     {"label": "bino_reserved_5", "eye": "both", "type": "Reserved", "unit": "unknown"},
@@ -409,6 +409,8 @@ class LSLManager:
                 return
 
             self.clock_sync.reset()
+            with self._trigger_lock:
+                self._trigger_queue.clear()
             self.worker_thread = LSLWorkerThread(self)
             self.worker_thread.start()
             logger.info("LSL streaming started successfully.")
@@ -438,6 +440,8 @@ class LSLManager:
                 return
 
             self.worker_thread = None
+            with self._trigger_lock:
+                self._trigger_queue.clear()
             logger.info("LSL streaming stopped.")
 
     @property

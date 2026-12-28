@@ -11,7 +11,7 @@ requires-python = ">=3.8"
 authors = [
     { name = "Pupilio", email = "zhugc2016@gmail.com" },
 ]
-license = "LicenseRef-Proprietary"
+license = { text = "Proprietary" }
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3",

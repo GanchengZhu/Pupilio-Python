@@ -146,3 +146,115 @@ class TestDetectValidation:
             pass
 
         assert output_dir.is_dir()
+
+
+class TestMonocularDataFixup:
+    def test_monocular_inactive_eye_does_not_wipe_bino_gaze(self, detector, tmp_path):
+        # Regression test (PupilioNative P0-4): in monocular mode (e.g. left-eye only),
+        # the inactive eye emits repeated (0, 0, 0) with valid=0. detect_stuck_gaze()
+        # must ignore rows where valid != 1 so it does not wipe valid bino_eye_* rows.
+        header = (
+            "timestamp,left_eye_gaze_position_x,left_eye_gaze_position_y,left_eye_pupil_diameter_mm,"
+            "left_eye_pupil_position_x,left_eye_pupil_position_y,left_eye_pupil_position_z,"
+            "left_eye_visual_angle_theta,left_eye_visual_angle_phi,"
+            "left_eye_visual_angle_vector_x,left_eye_visual_angle_vector_y,"
+            "left_eye_visual_angle_vector_z,left_eye_pixels_per_degree_x,left_eye_pixels_per_degree_y,"
+            "left_eye_valid,right_eye_gaze_position_x,right_eye_gaze_position_y,right_eye_pupil_diameter_mm,"
+            "right_eye_pupil_position_x,right_eye_pupil_position_y,right_eye_pupil_position_z,"
+            "right_eye_visual_angle_theta,right_eye_visual_angle_phi,right_eye_visual_angle_vector_x,"
+            "right_eye_visual_angle_vector_y,right_eye_visual_angle_vector_z,right_eye_pixels_per_degree_x,"
+            "right_eye_pixels_per_degree_y,right_eye_valid,"
+            "bino_eye_gaze_position_x,bino_eye_gaze_position_y,bino_eye_valid,"
+            "trigger\n"
+        )
+        rows = [header]
+        # 120 samples at 200 Hz (5 ms = 5,000,000 ns apart -> 600 ms fixation;
+        # Pupilio native CSV timestamps are in nanoseconds).
+        for i in range(120):
+            ts = 1_000_000_000 + i * 5_000_000
+            gx = 960.0 + (0.2 if i % 2 == 0 else -0.2)
+            gy = 540.0 + (0.2 if i % 3 == 0 else -0.2)
+            pupil = 4.0 + (0.01 * (i % 5))
+            # Left eye valid, right eye completely inactive (valid=0, all zeros), bino valid
+            rows.append(
+                f"{ts},{gx:.2f},{gy:.2f},{pupil:.3f},172.0,96.0,-600.0,0.0,0.0,0.0,0.0,-1.0,40.0,40.0,1,"
+                f"0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0,"
+                f"{gx:.2f},{gy:.2f},1,0\n"
+            )
+
+        csv_path = tmp_path / "mono.csv"
+        csv_path.write_text("".join(rows), encoding="utf-8")
+        out_dir = tmp_path / "out"
+
+        ok = detector.detect(
+            data_path=str(csv_path),
+            output_dir=str(out_dir),
+            which_eye="bino",
+            minimum_duration=80,
+            dispersion_threshold=1.5,
+        )
+        assert ok is True
+
+        fix_file = out_dir / "FIX_mono.csv"
+        assert fix_file.is_file(), f"Missing fixation output: {list(out_dir.iterdir())}"
+        fix_lines = [ln for ln in fix_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(fix_lines) >= 2, f"Expected at least 1 bino fixation, got: {fix_lines}"
+
+
+class TestEdgeCaseHardeningP1:
+    _HEADER = (
+        "timestamp,left_eye_gaze_position_x,left_eye_gaze_position_y,left_eye_pupil_diameter_mm,"
+        "left_eye_pupil_position_x,left_eye_pupil_position_y,left_eye_pupil_position_z,"
+        "left_eye_visual_angle_theta,left_eye_visual_angle_phi,"
+        "left_eye_visual_angle_vector_x,left_eye_visual_angle_vector_y,"
+        "left_eye_visual_angle_vector_z,left_eye_pixels_per_degree_x,left_eye_pixels_per_degree_y,"
+        "left_eye_valid,right_eye_gaze_position_x,right_eye_gaze_position_y,right_eye_pupil_diameter_mm,"
+        "right_eye_pupil_position_x,right_eye_pupil_position_y,right_eye_pupil_position_z,"
+        "right_eye_visual_angle_theta,right_eye_visual_angle_phi,right_eye_visual_angle_vector_x,"
+        "right_eye_visual_angle_vector_y,right_eye_visual_angle_vector_z,right_eye_pixels_per_degree_x,"
+        "right_eye_pixels_per_degree_y,right_eye_valid,"
+        "bino_eye_gaze_position_x,bino_eye_gaze_position_y,bino_eye_valid,"
+        "trigger\n"
+    )
+
+    def test_single_row_and_duplicate_timestamp_csv_succeed_without_missing_vel_crash(self, detector, tmp_path):
+        row = (
+            "1000000000,960.0,540.0,4.0,172,96,-600,0,0,0,0,-1,40,40,1,"
+            "960.0,540.0,4.0,172,96,-600,0,0,0,0,-1,40,40,1,"
+            "960.0,540.0,1,0\n"
+        )
+        single = tmp_path / "single.csv"
+        single.write_text(self._HEADER + row, encoding="utf-8")
+        assert detector.detect(str(single), str(tmp_path / "out_single"), "bino", 80, 1.0) is True
+
+        dup_ts = tmp_path / "dupts.csv"
+        dup_ts.write_text(self._HEADER + row * 5, encoding="utf-8")
+        assert detector.detect(str(dup_ts), str(tmp_path / "out_dupts"), "bino", 80, 1.0) is True
+
+    def test_duplicate_header_and_negative_timestamp_rejected(self, detector, tmp_path):
+        dup_hdr = tmp_path / "dup_hdr.csv"
+        dup_hdr.write_text("timestamp,timestamp\n1000,2000\n", encoding="utf-8")
+        with pytest.raises(RuntimeError):
+            detector.detect(str(dup_hdr), str(tmp_path / "out1"), "bino", 80, 1.0)
+
+        neg_ts = tmp_path / "neg_ts.csv"
+        neg_ts.write_text(
+            self._HEADER
+            + "-1,960.0,540.0,4.0,172,96,-600,0,0,0,0,-1,40,40,1,"
+            + "960.0,540.0,4.0,172,96,-600,0,0,0,0,-1,40,40,1,"
+            + "960.0,540.0,1,0\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError):
+            detector.detect(str(neg_ts), str(tmp_path / "out2"), "bino", 80, 1.0)
+
+    @pytest.mark.parametrize("bad_thresh", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_dispersion_threshold_rejected(self, detector, data_file, tmp_path, bad_thresh):
+        with pytest.raises(ValueError, match="dispersion_threshold"):
+            detector.detect(data_file, str(tmp_path), "bino", 80, bad_thresh)
+
+    def test_output_dir_as_existing_file_rejected(self, detector, data_file, tmp_path):
+        not_a_dir = tmp_path / "regular_file.txt"
+        not_a_dir.write_text("occupied", encoding="utf-8")
+        with pytest.raises(ValueError, match="not a directory"):
+            detector.detect(data_file, str(not_a_dir), "bino", 80, 1.0)

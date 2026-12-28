@@ -360,10 +360,15 @@ if __name__ == '__main__':
 
     # initialize the tracker
     pi = Pupilio()
+    sampling_started = False
     try:
         # calibrate the tracker
         pi.create_session(session_name="video_viewing")
         pi.calibration_draw(validate=True, hands_free=False, screen=win)
+
+        pi.start_sampling()
+        sampling_started = True
+        core.wait(0.1)
 
         # play the videos with the gaze cursor overlaid
         for _idx, vid_stim in vids.items():
@@ -373,6 +378,9 @@ if __name__ == '__main__':
             if not keep_going:
                 break
     finally:
+        if sampling_started:
+            pi.stop_sampling()
+            pi.save_data(os.path.join(subj_folder, "video_viewing.csv"))
         # release the tracker instance
         pi.release()
 

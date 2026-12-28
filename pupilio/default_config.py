@@ -417,6 +417,12 @@ class DefaultConfig:
         points = {2: "两", 5: "五", 9: "九"}.get(self.cali_mode, "几")
         self.instruction_enter_calibration = f"屏幕上会出现{points}个点，请依次注视这些点\n" \
                                              "按回车键或鼠标左键(或触击屏幕)开始校准"
+        self.instruction_manual_calibration = (
+            f"屏幕上会依次出现{points}个点，请注视目标点\n"
+            "按键(空格/回车/左键)后，请一直盯着当前点\n"
+            "直到切换下一点（退格键回退，R键重校）\n"
+            "按回车键或鼠标左键开始手动校准"
+        )
 
         self.instruction_hands_free_calibration = (
             "倒计时结束后屏幕上会出现几个点，请依次注视这些点"
@@ -426,6 +432,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "屏幕上会出现五个点，请依次注视这些点\n"
             "按回车键或鼠标左键(或触击屏幕)开始验证"
+        )
+        self.instruction_manual_validation = (
+            "屏幕上会依次出现五个验证点，请注视目标点\n"
+            "按键(空格/回车/左键)后，请一直盯着当前点\n"
+            "直到切换下一点（退格键回退，R键重校）\n"
+            "按回车键或鼠标左键开始手动验证"
         )
 
         # Validation result legends
@@ -458,6 +470,12 @@ class DefaultConfig:
         points = {2: "Two", 5: "Five", 9: "Nine"}.get(self.cali_mode, "Several")
         self.instruction_enter_calibration = f"{points} points will appear on screen, please look at them in sequence\n" \
                                              "Press Enter or left-click the mouse (or touch the screen) to start calibration"
+        self.instruction_manual_calibration = (
+            f"{points} points will appear one by one. Please look at the target.\n"
+            "Press Space/Enter/Click to sample, then keep staring steadily\n"
+            "at the point until it switches (BackSpace: back, R: restart).\n"
+            "Press Enter or left-click to start manual calibration."
+        )
 
         self.instruction_hands_free_calibration = (
             "Following the countdown, several points will appear on screen, please look at them in sequence"
@@ -467,6 +485,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "Five points will appear on screen, please look at them in sequence\n"
             "Press Enter or left-click the mouse (or touch the screen) to start validation."
+        )
+        self.instruction_manual_validation = (
+            "Five validation points will appear one by one. Please look at the target.\n"
+            "Press Space/Enter/Click to sample, then keep staring steadily\n"
+            "at the point until it switches (BackSpace: back, R: restart).\n"
+            "Press Enter or left-click to start manual validation."
         )
 
         # Validation result legends
@@ -499,6 +523,12 @@ class DefaultConfig:
         points = {2: "Deux", 5: "Cinq", 9: "Neuf"}.get(self.cali_mode, "Plusieurs")
         self.instruction_enter_calibration = f"{points} points apparaîtront à l'écran, veuillez les regarder dans l'ordre\n" \
                                              "Appuyez sur Entrée ou cliquez à gauche (cliquez sur l'écran) pour commencer l'étalonnage"
+        self.instruction_manual_calibration = (
+            f"{points} points apparaîtront un par un. Regardez le point cible.\n"
+            "Appuyez sur Espace/Entrée/Clic, puis fixez le point sans bouger\n"
+            "jusqu'au point suivant (Retour arrière: revenir, R: recommencer).\n"
+            "Appuyez sur Entrée ou cliquez à gauche pour commencer l'étalonnage manuel."
+        )
 
         self.instruction_hands_free_calibration = (
             "Après le compte à rebours, plusieurs points apparaîtront à l'écran, veuillez les regarder dans l'ordre."
@@ -508,6 +538,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "Cinq points apparaîtront à l'écran, veuillez les regarder.\n"
             "Appuyez sur Entrée ou cliquez sur l'écran (ou cliquez à gauche) pour commencer la validation."
+        )
+        self.instruction_manual_validation = (
+            "Cinq points de validation apparaîtront un par un. Regardez la cible.\n"
+            "Appuyez sur Espace/Entrée/Clic, puis fixez le point sans bouger\n"
+            "jusqu'au point suivant (Retour arrière: revenir, R: recommencer).\n"
+            "Appuyez sur Entrée ou cliquez à gauche pour commencer la validation manuelle."
         )
 
         # Validation result legends
@@ -542,6 +578,12 @@ class DefaultConfig:
             (f"Aparecerán {points} puntos en la pantalla, por favor mírelos en orden\n"
              "Presione Enter o haga clic con el botón izquierdo "
              "(haga clic en la pantalla) para comenzar la calibración")
+        self.instruction_manual_calibration = (
+            f"Aparecerán {points} puntos uno por uno. Mire el objetivo.\n"
+            "Presione Espacio/Enter/Clic y mantenga la mirada fija en el punto\n"
+            "hasta que cambie al siguiente (Retroceso: volver, R: reiniciar).\n"
+            "Presione Enter o haga clic izquierdo para iniciar la calibración manual."
+        )
 
         self.instruction_hands_free_calibration = (
             "Después de la cuenta regresiva, aparecerán varios puntos en la pantalla, por favor mírelos en orden."
@@ -551,6 +593,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "Aparecerán cinco puntos en la pantalla, por favor mírelos.\n"
             "Presione Enter o haga clic en la pantalla (o haga clic con el botón izquierdo) para comenzar la validación."
+        )
+        self.instruction_manual_validation = (
+            "Aparecerán cinco puntos de validación uno por uno. Mire el objetivo.\n"
+            "Presione Espacio/Enter/Clic y mantenga la mirada fija en el punto\n"
+            "hasta que cambie al siguiente (Retroceso: volver, R: reiniciar).\n"
+            "Presione Enter o haga clic izquierdo para iniciar la validación manual."
         )
 
         # Validation result legends
@@ -583,6 +631,12 @@ class DefaultConfig:
         points = {2: "兩", 5: "五", 9: "九"}.get(self.cali_mode, "幾")
         self.instruction_enter_calibration = f"畫面上會出現{points}個點，請按順序注視這些點\n" \
                                              "按下回車鍵或鼠標左鍵(點擊螢幕)開始校準"
+        self.instruction_manual_calibration = (
+            f"畫面上會依次出現{points}個點，請注視目標點\n"
+            "按鍵(空格/回車/左鍵)後，請一直盯著當前點\n"
+            "直到切換下一點（退格鍵回退，R鍵重校）\n"
+            "按下回車鍵或鼠標左鍵開始手動校準"
+        )
 
         self.instruction_hands_free_calibration = (
             "倒數計時後畫面會顯示幾個點，請按順序注視這些點。"
@@ -592,6 +646,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "畫面上會出現五個點，請注視這些點。\n"
             "按下回車鍵或點擊螢幕（或者鼠標左鍵）開始驗證。"
+        )
+        self.instruction_manual_validation = (
+            "畫面上會依次出現五個驗證點，請注視目標點\n"
+            "按鍵(空格/回車/左鍵)後，請一直盯著當前點\n"
+            "直到切換下一點（退格鍵回退，R鍵重校）\n"
+            "按下回車鍵或鼠標左鍵開始手動驗證"
         )
 
         # Validation result legends
@@ -624,6 +684,12 @@ class DefaultConfig:
         points = {2: "2", 5: "5", 9: "9"}.get(self.cali_mode, "いくつか")
         self.instruction_enter_calibration = f"画面に{points}つの点が表示されますので、その順番で注視してください\n" \
                                              "Enterキーまたは左クリック（画面をクリック）でキャリブレーションを開始します"
+        self.instruction_manual_calibration = (
+            f"画面に{points}つの点が順番に表示されます。目標点を注視してください\n"
+            "Space/Enter/左クリックを押したら、次の点に切り替わるまでずっと見つめてください\n"
+            "（BackSpaceで戻る、Rキーでやり直し）\n"
+            "Enterキーまたは左クリックで手動キャリブレーションを開始します"
+        )
         self.instruction_hands_free_calibration = (
             "カウントダウン後、画面にいくつかの点が表示されますので、その順番で注視してください。"
         )
@@ -632,6 +698,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "画面に5つの点が表示されますので、それらを注視してください。\n"
             "Enterキーまたは左クリック（画面をクリック）で検証を開始します。"
+        )
+        self.instruction_manual_validation = (
+            "画面に5つの検証点が順番に表示されます。目標点を注視してください\n"
+            "Space/Enter/左クリックを押したら、次の点に切り替わるまでずっと見つめてください\n"
+            "（BackSpaceで戻る、Rキーでやり直し）\n"
+            "Enterキーまたは左クリックで手動検証を開始します"
         )
 
         # Validation result legends
@@ -664,6 +736,12 @@ class DefaultConfig:
         points = {2: "두", 5: "다섯", 9: "아홉"}.get(self.cali_mode, "여러")
         self.instruction_enter_calibration = f"화면에 {points} 개의 점이 나타나면 순서대로 주시하세요\n" \
                                              "Enter 키 또는 왼쪽 클릭(화면 클릭)으로 교정 시작"
+        self.instruction_manual_calibration = (
+            f"화면에 {points} 개의 점이 하나씩 나타납니다. 목표 점을 주시하세요.\n"
+            "Space/Enter/클릭 후 다음 점으로 바뀔 때까지 계속 주시해 주세요\n"
+            "(BackSpace: 이전 점, R: 다시 시작)\n"
+            "Enter 키 또는 왼쪽 클릭으로 수동 교정을 시작합니다."
+        )
 
         self.instruction_hands_free_calibration = (
             "카운트다운 후 화면에 여러 점이 나타납니다. 순서대로 주시해주세요."
@@ -673,6 +751,12 @@ class DefaultConfig:
         self.instruction_enter_validation = (
             "화면에 다섯 개의 점이 나타납니다. 그 점들을 주시해주세요.\n"
             "Enter 키 또는 왼쪽 클릭(화면 클릭)으로 검증을 시작합니다."
+        )
+        self.instruction_manual_validation = (
+            "화면에 다섯 개의 검증 점이 하나씩 나타납니다. 목표 점을 주시하세요.\n"
+            "Space/Enter/클릭 후 다음 점으로 바뀔 때까지 계속 주시해 주세요\n"
+            "(BackSpace: 이전 점, R: 다시 시작)\n"
+            "Enter 키 또는 왼쪽 클릭으로 수동 검증을 시작합니다."
         )
 
         # Validation result legends

@@ -75,6 +75,22 @@ class TestPyGameUIBackend:
         backend.draw_rounded_rect((100, 100, 200, 60), color, radius=14, line_width=2)
         backend.draw_circle(200, 130, 12, color, line_width=0)
 
+    def test_translucent_circle_preserves_linear_alpha_and_caches(self, backend, pygame_screen):
+        # Regression test: pygame.gfxdraw.filled_circle on a SRCALPHA surface
+        # previously squared alpha (a^2 / 255), turning alpha=72 into ~20.
+        backend.before_draw((255, 255, 255))
+        backend.draw_circle(200, 200, 24, (0, 0, 0, 72), line_width=0)
+        r, g, b = pygame_screen.get_at((200, 200))[:3]
+        expected = round(255 * (1.0 - 72.0 / 255.0))  # 183 (old gfxdraw bug gave ~235)
+        assert abs(r - expected) <= 6, f"expected ~{expected}, got ({r}, {g}, {b})"
+        assert abs(g - expected) <= 6
+        assert abs(b - expected) <= 6
+
+        # Identical translucent circle hits cache; oversized radius is safely ignored.
+        backend.draw_circle(250, 200, 24, (0, 0, 0, 72), line_width=0)
+        assert len(backend._circle_cache) == 1
+        backend.draw_circle(200, 200, 50000, (0, 0, 0, 72), line_width=0)
+
     @pytest.mark.parametrize("align", ["center", "left", "right"])
     def test_draw_text_alignments(self, backend, align):
         backend.draw_text("Pupilio", "Arial", 24, (0, 0, 0), (100, 100, 400, 40), align)
@@ -194,4 +210,120 @@ class TestPsychoPyUIBackend:
         assert backend.pixel_to_psychopy_coordinate(960, 540) == (0, 0)
         assert backend.pixel_to_psychopy_coordinate(0, 0) == (-960, 540)
         assert backend.pixel_to_psychopy_coordinate(1920, 1080) == (960, -540)
+
+    def test_rgba_opacity_survives_psychopy_color_assignment_reset(self):
+        # Regression test: PsychoPy's ShapeStim resets Color.alpha to 1.0 whenever
+        # fillColor or lineColor is assigned. draw_circle / draw_rect /
+        # draw_rounded_rect must assign colors BEFORE opacity.
+        from collections import OrderedDict
+        from pupilio.ui_backend import PsychoPyUIBackend
+
+        class AlphaResettingStim:
+            def __init__(self):
+                self._opacity = 1.0
+                self.drawn_opacities = []
+                self.pos = (0, 0)
+                self.size = (0, 0)
+                self.vertices = []
+                self.lineWidth = 1
+
+            @property
+            def opacity(self):
+                return self._opacity
+
+            @opacity.setter
+            def opacity(self, value):
+                self._opacity = value
+
+            @property
+            def fillColor(self):
+                return None
+
+            @fillColor.setter
+            def fillColor(self, value):
+                self._opacity = 1.0  # Mimics real PsychoPy Color.alpha reset
+
+            @property
+            def lineColor(self):
+                return None
+
+            @lineColor.setter
+            def lineColor(self, value):
+                self._opacity = 1.0  # Mimics real PsychoPy Color.alpha reset
+
+            def draw(self):
+                self.drawn_opacities.append(self._opacity)
+
+        class FakeWindow:
+            size = (1920, 1080)
+
+        backend = PsychoPyUIBackend.__new__(PsychoPyUIBackend)
+        backend.win = FakeWindow()
+        backend.viewport = None
+        backend.circle_stim = AlphaResettingStim()
+        backend.rect_stim = AlphaResettingStim()
+        backend.rounded_rect_stim = AlphaResettingStim()
+        backend._rounded_rect_vert_cache = OrderedDict()
+
+        expected = 18.0 / 255.0
+        backend.draw_circle(100, 100, 15, (15, 23, 42, 18), line_width=0)
+        backend.draw_rect((10, 10, 100, 40), (15, 23, 42, 18), line_width=0)
+        backend.draw_rounded_rect((10, 10, 100, 40), (15, 23, 42, 18), radius=10, line_width=0)
+
+        assert backend.circle_stim.drawn_opacities == [pytest.approx(expected)]
+        assert backend.rect_stim.drawn_opacities == [pytest.approx(expected)]
+        assert backend.rounded_rect_stim.drawn_opacities == [pytest.approx(expected)]
+
+    def test_psychopy_caches_rounded_rect_stims_and_dynamic_cm_text(self):
+        from collections import OrderedDict
+        from types import SimpleNamespace
+        from pupilio.ui_backend import PsychoPyUIBackend
+
+        created_shapes = []
+        created_texts = []
+
+        class StubShape:
+            def __init__(self, win, vertices=None, **kw):
+                created_shapes.append(len(vertices))
+                self.vertices = vertices
+                self.pos = (0, 0)
+                self.lineColor = None
+                self.fillColor = None
+                self.opacity = 1.0
+                self.lineWidth = 1
+
+            def draw(self):
+                pass
+
+        class StubText:
+            def __init__(self, win, text="", color=(0, 0, 0), **kw):
+                created_texts.append(text)
+                self.text = text
+                self.color = color
+                self.pos = (0, 0)
+
+            def draw(self):
+                pass
+
+        backend = PsychoPyUIBackend.__new__(PsychoPyUIBackend)
+        backend.win = SimpleNamespace(size=(1920, 1080))
+        backend.viewport = None
+        backend.visual = SimpleNamespace(ShapeStim=StubShape, TextStim=StubText)
+        backend._rounded_rect_vert_cache = OrderedDict()
+        backend._rounded_rect_stims = OrderedDict()
+        backend.text_slots = OrderedDict()
+
+        # Drawing same rounded-rect geometry 10 times creates only 1 ShapeStim (zero GLU re-triangulation)
+        for _ in range(10):
+            backend.draw_rounded_rect((100, 100, 640, 116), (248, 250, 252), radius=18)
+        assert len(created_shapes) == 1
+
+        # Static ruler ticks stay in separate cached slots; dynamic "XX.X cm" values reuse ONE TextStim!
+        backend.draw_text("50 cm", "Microsoft YaHei UI", 13, (5, 150, 105), (0, 0, 64, 20), align="center")
+        backend.draw_text("70 cm", "Microsoft YaHei UI", 13, (5, 150, 105), (100, 0, 64, 20), align="center")
+        for v in ("58.1 cm", "58.2 cm", "58.3 cm", "60.0 cm", "-- cm"):
+            backend.draw_text(v, "Microsoft YaHei UI", 23, (15, 23, 42), (400, 0, 138, 32), align="right")
+
+        assert len(created_texts) == 3  # 50 cm, 70 cm, and ONE shared dynamic cm slot
+        assert len(backend.text_slots) == 3
 
