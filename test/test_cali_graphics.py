@@ -4,6 +4,8 @@
 # Drawing goes to a recording test double rather than a real window, so the
 # phase transitions can be driven deterministically without a display.
 
+import time
+
 import numpy as np
 import pytest
 
@@ -171,6 +173,36 @@ class TestPhaseTransitions:
             assert ui._exit is True
             assert backend.capped is False
             assert backend.frames == 1
+        finally:
+            pupil_io.set_calibration_mode(original_mode)
+
+    def test_quit_at_validation_prompt_preserves_completed_calibration(self, make_ui, pupil_io):
+        completed = set()
+        n_points = len(pupil_io.calibration_points)
+        original_mode = pupil_io.config.cali_mode
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            completed.add(pid)
+            return (
+                ET_ReturnCode.ET_SUCCESS.value
+                if len(completed) == n_points
+                else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            )
+
+        pupil_io.calibration = fake_cali
+        ui, backend = make_ui(
+            actions=["continue", "continue", None, "quit"],
+            max_frames=20,
+        )
+        try:
+            ui.draw(validate=True)
+
+            assert ui._calibration_completed is True
+            assert ui._exit is True
+            assert ui._fallback_to_no_cali_mode is False
+            assert pupil_io.config.cali_mode == original_mode
         finally:
             pupil_io.set_calibration_mode(original_mode)
 
@@ -548,7 +580,7 @@ class TestValidationScoring:
 
 
 class TestManualCalibration:
-    def test_manual_mode_waits_for_continue_before_sampling(self, make_ui, pupil_io):
+    def test_manual_mode_samples_from_target_onset_and_waits_for_confirm(self, make_ui, pupil_io):
         called_while_manual = []
 
         def fake_cali(pid):
@@ -562,9 +594,32 @@ class TestManualCalibration:
         # Enter prompt -> enter calibration -> idle for several frames -> quit (triggers no-cali fallback)
         ui, backend = make_ui(actions=["continue", "continue", None, None, None, "quit"], max_frames=20)
         original_mode = pupil_io.config.cali_mode
+        snapshots = []
+        original_after = backend.after_draw
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                snapshots.append(
+                    (
+                        ui._calibration_point_index,
+                        ui._manual_collecting,
+                        ui._manual_target_ready,
+                        len(called_while_manual),
+                    )
+                )
+            original_after()
+
+        backend.after_draw = _after
         try:
             ui.draw(validate=False, manual=True)
-            assert called_while_manual == []
+            # Sampling begins as soon as the target appears, before any
+            # confirmation, and the target is held while waiting for the operator.
+            assert called_while_manual
+            assert set(called_while_manual) == {0}
+            assert snapshots[0] == (0, True, False, 1)
+            assert all(idx == 0 for idx, _, _, _ in snapshots)
+            assert all(ready is False for _, _, ready, _ in snapshots)
+            assert snapshots[-1][3] >= 3
             assert "draw_image" in backend.names()
         finally:
             pupil_io.set_calibration_mode(original_mode)
@@ -585,12 +640,11 @@ class TestManualCalibration:
 
         pupil_io.calibration = fake_cali
         # Frame 1: continue (head -> prompt)
-        # Frame 2: continue (prompt -> cali pt 0, waiting)
-        # Frame 3: continue (start pt 0, sample 1 -> CONTINUE)
-        # Frame 4: None (pt 0, sample 2 -> NEXT_POINT, move to pt 1 waiting)
-        # Frame 5: None (pt 1 waiting, must not sample)
-        # Frame 6: continue (start pt 1, sample 1 -> CONTINUE)
-        # Frame 7: None (pt 1, sample 2 -> SUCCESS, exit)
+        # Frame 2: continue (prompt -> cali pt 0, sample 1 -> CONTINUE)
+        # Frame 3: continue (confirm latched; sample 2 -> NEXT_POINT -> pt 1)
+        # Frame 4: None (pt 1 starts sampling -> sample 1 CONTINUE)
+        # Frame 5: None (sample 2 -> SUCCESS, waits for confirm)
+        # Frame 6: continue (confirm final target -> exit)
         ui, backend = make_ui(
             actions=["continue", "continue", "continue", None, None, "continue", None],
             max_frames=20,
@@ -601,71 +655,253 @@ class TestManualCalibration:
         assert backend.capped is False
         assert completed == set(range(n_pts))
 
-    def test_manual_mode_backspace_cancels_sampling_and_steps_back(self, make_ui, pupil_io):
-        from pupilio.callback import CalibrationListener
-
-        class RecordingListener(CalibrationListener):
-            def __init__(self):
-                super().__init__()
-                self.seen = []
-
-            def on_calibration_target_onset(self, point_index):
-                self.seen.append(point_index)
-
+    def test_manual_confirmation_advances_only_after_native_completion(self, make_ui, pupil_io):
         completed = set()
         sampled = []
         n_pts = len(pupil_io.calibration_points)
+        orig_mode = pupil_io.config.cali_mode
 
         def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
             sampled.append(pid)
             if pid in completed:
                 return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
-            if pid == 0:
-                completed.add(0)
-                return ET_ReturnCode.ET_CALI_NEXT_POINT.value
-            if sampled.count(1) < 2:
-                return ET_ReturnCode.ET_CALI_CONTINUE.value
-            completed.add(1)
-            return ET_ReturnCode.ET_SUCCESS.value
+            completed.add(pid)
+            return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
 
-        listener = RecordingListener()
-        orig_listener = pupil_io.config.calibration_listener
-        pupil_io.config.calibration_listener = listener
         pupil_io.calibration = fake_cali
+        ui, backend = make_ui(actions=["continue", "continue", None, "continue", "quit"], max_frames=20)
+        snapshots = []
+        original_after = backend.after_draw
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                snapshots.append((ui._calibration_point_index, ui._manual_target_ready))
+            original_after()
+
+        backend.after_draw = _after
         try:
-            # 1: continue (head -> prompt)
-            # 2: continue (prompt -> pt 0 waiting; onset 0)
-            # 3: previous at pt 0 waiting (stays at 0)
-            # 4: continue (pt 0 completes immediately -> moves to pt 1 waiting; onset 1)
-            # 5: continue (pt 1 starts sampling -> 1st sample CONTINUE)
-            # 6: previous (cancels active sampling on pt 1, stays on pt 1 waiting)
-            # 7: None (still waiting on pt 1, no sample)
-            # 8: previous (steps back from pt 1 to pt 0 waiting; onset 0)
-            # 9: continue (pt 0 already completed -> returns NEXT_POINT -> skips to pt 1 waiting; onset 1)
-            # 10: continue (pt 1 2nd sample -> SUCCESS)
+            ui.draw(validate=False, manual=True)
+            # Target 0 completes on its first sample but stays on screen until the
+            # operator confirms; only then does target 1 appear and start sampling.
+            assert snapshots[0] == (0, True)
+            assert snapshots[1] == (0, True)
+            assert snapshots[2][0] == 1
+            assert sampled == [0, 1]
+        finally:
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_early_confirm_advances_when_sampling_completes(self, make_ui, pupil_io):
+        calls = {}
+        orig_mode = pupil_io.config.cali_mode
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            calls[pid] = calls.get(pid, 0) + 1
+            if pid == 0 and calls[pid] >= 2:
+                return ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            return ET_ReturnCode.ET_CALI_CONTINUE.value
+
+        pupil_io.calibration = fake_cali
+        ui, backend = make_ui(actions=["continue", "continue", "continue", None, "quit"], max_frames=20)
+        indices = []
+        original_after = backend.after_draw
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                indices.append(ui._calibration_point_index)
+            original_after()
+
+        backend.after_draw = _after
+        try:
+            ui.draw(validate=False, manual=True)
+            # The confirm on frame 3 arrives while point 0 still needs one more
+            # sample. It is remembered and released when point 0 completes on
+            # that same frame, so target 1 starts without another keypress.
+            assert indices[0] == 0
+            assert indices[1] == 1
+            assert calls.get(0) == 2
+            assert calls.get(1, 0) >= 1
+        finally:
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_confirm_is_not_dropped_inside_transition_grace(self, make_ui, pupil_io):
+        completed = set()
+        n_pts = len(pupil_io.calibration_points)
+        orig_mode = pupil_io.config.cali_mode
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            if pid in completed:
+                return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            completed.add(pid)
+            return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+
+        pupil_io.calibration = fake_cali
+        ui, backend = make_ui(actions=["continue", "continue", "continue", None, "quit"], max_frames=20)
+        original_check_action = backend.check_action
+        original_after = backend.after_draw
+        indices = []
+
+        def _check_action():
+            # Simulate a transition grace window at the moment target 0 is ready.
+            if ui._manual and ui._phase_calibration and ui._manual_target_ready:
+                ui._input_grace_until = time.time() + 5.0
+            return original_check_action()
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                indices.append(ui._calibration_point_index)
+            original_after()
+
+        backend.check_action = _check_action
+        backend.after_draw = _after
+        try:
+            ui.draw(validate=False, manual=True)
+            # Frame 2: target 0 is ready. Frame 3 confirms inside the artificial
+            # grace window; manual confirmation must not be discarded, so target 1
+            # follows instead of leaving the session stuck on target 0.
+            assert indices[0] == 0
+            assert indices[1] == 1
+        finally:
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_confirm_pending_draws_gradient_glow(self, make_ui, pupil_io):
+        from pupilio.cali_graphics import COLOR_GREEN
+
+        orig_cali = pupil_io.calibration
+        orig_mode = pupil_io.config.cali_mode
+        pupil_io.calibration = lambda pid: (
+            ET_ReturnCode.ET_SUCCESS.value
+            if int(pupil_io.config.cali_mode) == 0
+            else ET_ReturnCode.ET_CALI_CONTINUE.value
+        )
+        try:
             ui, backend = make_ui(
-                actions=[
-                    "continue",
-                    "continue",
-                    "previous",
-                    "continue",
-                    "continue",
-                    "previous",
-                    None,
-                    "previous",
-                    "continue",
-                    "continue",
-                ],
-                max_frames=30,
+                actions=["continue", "continue", "continue", None, "quit"],
+                max_frames=20,
             )
             ui.draw(validate=False, manual=True)
-
-            assert ui._exit is True
-            assert backend.capped is False
-            assert sampled == [0, 1, 0, 1]
-            assert listener.seen == [0, 1, 0, 1]
+            circles = [args for name, args in backend.calls if name == "draw_circle"]
+            glow = [
+                circle
+                for circle in circles
+                if len(circle[3]) == 4 and circle[3][:3] == COLOR_GREEN and circle[4] == 0
+            ]
+            assert glow
+            assert 51 <= max(circle[2] for circle in glow) <= 66
+            assert len({circle[3][3] for circle in glow}) >= 2
         finally:
-            pupil_io.config.calibration_listener = orig_listener
+            pupil_io.calibration = orig_cali
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_confirm_glow_scales_with_target_size(self, make_ui, pupil_io):
+        from pupilio.cali_graphics import COLOR_GREEN
+
+        ui, backend = make_ui()
+        ui._manual = True
+        ui._manual_confirm_pending = True
+
+        ui._render_calibration_target(0.0)
+
+        circles = [args for name, args in backend.calls if name == "draw_circle"]
+        glow = [
+            circle
+            for circle in circles
+            if len(circle[3]) == 4 and circle[3][:3] == COLOR_GREEN and circle[4] == 0
+        ]
+        assert min(circle[2] for circle in glow) == 15
+        assert max(circle[2] for circle in glow) == 51
+
+    def test_manual_confirm_pending_has_glow_without_bubbles(self, make_ui, pupil_io):
+        from pupilio.cali_graphics import COLOR_GREEN
+
+        ui, backend = make_ui()
+        ui._manual = True
+        ui._manual_confirm_pending = True
+
+        ui._render_calibration_target(0.0)
+
+        circles = [args for name, args in backend.calls if name == "draw_circle"]
+        glow = [
+            circle
+            for circle in circles
+            if len(circle[3]) == 4 and circle[3][:3] == COLOR_GREEN and circle[4] == 0
+        ]
+        assert glow
+        assert not any(circle[4] == 2 for circle in circles)
+
+    def test_manual_backspace_withdraws_early_confirm(self, make_ui, pupil_io):
+        calls = []
+        orig_mode = pupil_io.config.cali_mode
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            calls.append(pid)
+            return ET_ReturnCode.ET_CALI_CONTINUE.value
+
+        pupil_io.calibration = fake_cali
+        ui, backend = make_ui(
+            actions=["continue", "continue", "continue", "previous", None, "quit"],
+            max_frames=20,
+        )
+        pending = []
+        original_after = backend.after_draw
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                pending.append(ui._manual_confirm_pending)
+            original_after()
+
+        backend.after_draw = _after
+        try:
+            ui.draw(validate=False, manual=True)
+            # False at target onset, True after the early confirm, False once
+            # Backspace withdraws it; sampling keeps running on the same target.
+            assert pending[:3] == [False, True, False]
+            assert set(calls) == {0}
+        finally:
+            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_backspace_steps_back_to_previous_target(self, make_ui, pupil_io):
+        completed = set()
+        n_pts = len(pupil_io.calibration_points)
+        orig_mode = pupil_io.config.cali_mode
+
+        def fake_cali(pid):
+            if int(pupil_io.config.cali_mode) == 0:
+                return ET_ReturnCode.ET_SUCCESS.value
+            if pid in completed:
+                return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+            completed.add(pid)
+            return ET_ReturnCode.ET_SUCCESS.value if len(completed) == n_pts else ET_ReturnCode.ET_CALI_NEXT_POINT.value
+
+        pupil_io.calibration = fake_cali
+        ui, backend = make_ui(
+            actions=["continue", "continue", None, "continue", None, "previous", "quit"],
+            max_frames=20,
+        )
+        states = []
+        original_after = backend.after_draw
+
+        def _after():
+            if ui._manual and ui._phase_calibration:
+                states.append((ui._calibration_point_index, ui._manual_target_ready))
+            original_after()
+
+        backend.after_draw = _after
+        try:
+            ui.draw(validate=False, manual=True)
+            # target 0 ready -> confirm -> target 1 -> Backspace returns to
+            # target 0, which the native tracker already considers complete.
+            assert [state[0] for state in states[:5]] == [0, 0, 1, 1, 0]
+            assert states[-1] == (0, True)
+        finally:
+            pupil_io.set_calibration_mode(orig_mode)
 
     @pytest.mark.parametrize(
         "cfg_flag, call_arg, expected",
@@ -807,9 +1043,7 @@ class TestDistanceBarAndSafeRange:
 
 
 class TestManualValidation:
-    def test_manual_validation_waits_for_continue_before_sampling(self, make_ui, pupil_io):
-        import time
-
+    def test_manual_validation_samples_from_target_onset(self, make_ui, pupil_io):
         orig_est = pupil_io.estimate_gaze
         est_calls = []
 
@@ -828,26 +1062,19 @@ class TestManualValidation:
             ui._phase_validation = True
             ui._calibration_drawing_list = [0, 1]
 
-            # Waiting state: draws animation, does NOT call estimate_gaze or pop target
+            # Manual validation samples as soon as the target appears; the
+            # keypress only confirms the target.
             ui._draw_validation_point()
             ui._draw_validation_point()
-            assert est_calls == []
+            assert len(est_calls) == 2
             assert ui._calibration_drawing_list == [0, 1]
-
-            # After operator triggers collection, estimate_gaze is called
-            ui._manual_val_collecting = True
-            ui._validation_timer = time.time()
-            ui._draw_validation_point()
-            assert len(est_calls) == 1
-            assert len(ui._validation_left_sample_store[1]) == 1
+            assert len(ui._validation_left_sample_store[1]) == 2
+            assert len(ui._validation_right_sample_store[1]) == 2
         finally:
             pupil_io.estimate_gaze = orig_est
 
-    def test_manual_validation_backspace_cancels_then_steps_back(self, make_ui, pupil_io):
-        orig_cali = pupil_io.calibration
+    def test_manual_validation_confirm_advances_immediately(self, make_ui, pupil_io):
         orig_est = pupil_io.estimate_gaze
-        orig_mode = pupil_io.config.cali_mode
-        pupil_io.calibration = lambda pid: ET_ReturnCode.ET_SUCCESS.value
 
         def _fake_est():
             l = np.zeros(14, dtype=np.float32)
@@ -858,34 +1085,90 @@ class TestManualValidation:
 
         pupil_io.estimate_gaze = _fake_est
         try:
-            # Start directly in manual validation via state setup inside draw:
-            # Frame 1..3: adjust -> cali prep -> cali done -> val prep
-            # Frame 4: continue -> enter validation (waiting on pt 4)
-            # Frame 5: continue -> start collecting pt 4
-            # Frame 6: previous -> cancel collecting pt 4 (samples cleared, stays on pt 4)
-            # Simulate completed pt 3 in history, then Frame 7: previous -> steps back to pt 3
-            ui, _ = make_ui(
-                actions=[
-                    "continue",  # adjust -> cali prep
-                    "continue",  # cali prep -> cali (returns SUCCESS immediately -> val prep)
-                    "continue",  # cali target / val prep
-                    "continue",  # enter validation (waiting)
-                    "continue",  # start collecting current target
-                    "previous",  # cancel collecting current target
-                    "quit",
-                ],
-                max_frames=30,
-            )
-            played = []
-            ui.play_sound = lambda s: played.append(s)
+            ui, backend = make_ui(actions=[None, None, "continue"], max_frames=3)
+            orig_init = ui.initialize_variables
+            orig_after = backend.after_draw
+            snapshots = []
 
-            # Force cali to finish on first call when collecting starts
-            ui.draw(validate=True, manual=True)
-            assert ui._manual_val_collecting is False
+            def _setup_val_state():
+                orig_init()
+                ui._phase_adjust_position = False
+                ui._phase_validation = True
+                ui._calibration_drawing_list = [0, 1]
+
+            def _record_after():
+                snapshots.append(
+                    (
+                        list(ui._calibration_drawing_list),
+                        list(ui._validation_history),
+                        ui._manual_val_collecting,
+                    )
+                )
+                orig_after()
+
+            ui.initialize_variables = _setup_val_state
+            backend.after_draw = _record_after
+
+            ui.draw(validate=False, manual=True)
+
+            # The confirm on frame 3 completes the current target immediately;
+            # target 0 starts sampling in the same frame, with no 1.5 s wait.
+            assert snapshots[0] == ([0, 1], [], True)
+            assert snapshots[1] == ([0, 1], [], True)
+            assert snapshots[2] == ([0], [1], True)
         finally:
-            pupil_io.calibration = orig_cali
             pupil_io.estimate_gaze = orig_est
-            pupil_io.set_calibration_mode(orig_mode)
+
+    def test_manual_validation_confirm_is_not_dropped_inside_transition_grace(
+        self, make_ui, pupil_io
+    ):
+        orig_est = pupil_io.estimate_gaze
+        pupil_io.estimate_gaze = lambda: (
+            ET_ReturnCode.ET_SUCCESS.value,
+            np.zeros(14, dtype=np.float32),
+            np.zeros(14, dtype=np.float32),
+            np.zeros(10, dtype=np.float32),
+            0,
+            0,
+        )
+        try:
+            ui, backend = make_ui(actions=[None, "continue"], max_frames=2)
+            orig_init = ui.initialize_variables
+            orig_check = backend.check_action
+            orig_after = backend.after_draw
+            snapshots = []
+
+            def _setup_val_state():
+                orig_init()
+                ui._phase_adjust_position = False
+                ui._phase_validation = True
+                ui._calibration_drawing_list = [0, 1]
+
+            def _check():
+                # Simulate a transition grace window at the moment validation is active.
+                if ui._manual and ui._phase_validation and not ui._drawing_validation_result:
+                    ui._input_grace_until = time.time() + 5.0
+                return orig_check()
+
+            def _record_after():
+                if ui._manual and ui._phase_validation:
+                    snapshots.append(
+                        (list(ui._calibration_drawing_list), list(ui._validation_history))
+                    )
+                orig_after()
+
+            ui.initialize_variables = _setup_val_state
+            backend.check_action = _check
+            backend.after_draw = _record_after
+
+            ui.draw(validate=False, manual=True)
+
+            # The confirm on frame 2 lands inside the artificial grace window but
+            # must still complete target 1 immediately.
+            assert snapshots[0] == ([0, 1], [])
+            assert snapshots[1] == ([0], [1])
+        finally:
+            pupil_io.estimate_gaze = orig_est
 
     def test_manual_validation_backspace_restores_previous_point_from_history(self, make_ui, pupil_io):
         orig_est = pupil_io.estimate_gaze
@@ -938,10 +1221,127 @@ class TestManualValidation:
             ui, backend = make_ui(actions=["continue", None, "quit"], max_frames=10)
             ui.draw(validate=False, manual=True)
             joined = "\n".join(backend.texts())
-            assert "一直盯着" in joined
+            assert "注视后" in joined
             assert "手动校准" in joined
         finally:
             pupil_io.config.instruction_language(orig_lang)
+
+
+class TestValidationGazeCursor:
+    @staticmethod
+    def _estimate_with(left_xy, right_xy):
+        def _estimate():
+            left = np.zeros(14, dtype=np.float32)
+            right = np.zeros(14, dtype=np.float32)
+            left[0], left[1], left[5], left[13] = left_xy[0], left_xy[1], -600.0, 1.0
+            right[0], right[1], right[5], right[13] = right_xy[0], right_xy[1], -600.0, 1.0
+            return (
+                ET_ReturnCode.ET_SUCCESS.value,
+                left,
+                right,
+                np.zeros(10, dtype=np.float32),
+                0,
+                0,
+            )
+
+        return _estimate
+
+    def test_validation_gaze_cursor_can_be_disabled(self, make_ui, pupil_io):
+        pupil_io.config.show_validation_gaze_cursor = 0
+        pupil_io.estimate_gaze = self._estimate_with((120.0, 240.0), (1300.0, 700.0))
+        ui, backend = make_ui()
+        ui._phase_validation = True
+        ui._calibration_drawing_list = [0]
+        ui._validation_timer = time.time()
+
+        ui._draw_validation_point()
+
+        assert "draw_circle" not in backend.names()
+        assert "draw_line" not in backend.names()
+        assert len(ui._validation_left_sample_store[0]) == 1
+
+    def test_validation_gaze_cursor_draws_active_eye_positions(self, make_ui, pupil_io):
+        from pupilio.cali_graphics import COLOR_CORAL, COLOR_CRIMSON
+
+        pupil_io.estimate_gaze = self._estimate_with((120.0, 240.0), (1300.0, 700.0))
+        ui, backend = make_ui()
+        ui._phase_validation = True
+        ui._calibration_drawing_list = [0]
+        ui._validation_timer = time.time()
+
+        ui._draw_validation_point()
+
+        circles = [args for name, args in backend.calls if name == "draw_circle"]
+        assert any(
+            circle[0] == 120 and circle[1] == 240 and circle[2] == 32
+            and circle[3] == COLOR_CRIMSON and circle[4] == 3
+            for circle in circles
+        )
+        assert any(
+            circle[0] == 1300 and circle[1] == 700 and circle[2] == 32
+            and circle[3] == COLOR_CORAL and circle[4] == 3
+            for circle in circles
+        )
+        lines = [args for name, args in backend.calls if name == "draw_line"]
+        assert any(
+            line[0] == 72 and line[1] == 240 and line[2] == 168 and line[3] == 240
+            and line[4] == COLOR_CRIMSON and line[5] == 4
+            for line in lines
+        )
+        assert any(
+            line[0] == 120 and line[1] == 192 and line[2] == 120 and line[3] == 288
+            and line[4] == COLOR_CRIMSON and line[5] == 4
+            for line in lines
+        )
+        assert any(
+            line[0] == 1252 and line[1] == 700 and line[2] == 1348 and line[3] == 700
+            and line[4] == COLOR_CORAL and line[5] == 4
+            for line in lines
+        )
+        assert any(
+            line[0] == 1300 and line[1] == 652 and line[2] == 1300 and line[3] == 748
+            and line[4] == COLOR_CORAL and line[5] == 4
+            for line in lines
+        )
+        assert len(ui._validation_left_sample_store[0]) == 1
+        assert len(ui._validation_right_sample_store[0]) == 1
+
+    def test_validation_gaze_cursor_obeys_active_eye(self, make_ui, pupil_io):
+        from pupilio.cali_graphics import COLOR_CORAL, COLOR_CRIMSON
+        from pupilio.misc import ActiveEye
+
+        pupil_io.config.show_validation_gaze_cursor = 1
+        pupil_io.config.active_eye = ActiveEye.LEFT_EYE
+        pupil_io.estimate_gaze = self._estimate_with((120.0, 240.0), (1300.0, 700.0))
+        ui, backend = make_ui()
+        ui._phase_validation = True
+        ui._calibration_drawing_list = [0]
+        ui._validation_timer = time.time()
+
+        ui._draw_validation_point()
+
+        circles = [args for name, args in backend.calls if name == "draw_circle"]
+        assert any(circle[3] == COLOR_CRIMSON for circle in circles)
+        assert not any(circle[3] == COLOR_CORAL for circle in circles)
+        lines = [args for name, args in backend.calls if name == "draw_line"]
+        assert any(line[4] == COLOR_CRIMSON for line in lines)
+        assert not any(line[4] == COLOR_CORAL for line in lines)
+
+    def test_validation_gaze_cursor_visible_during_manual_validation(self, make_ui, pupil_io):
+        pupil_io.config.show_validation_gaze_cursor = 1
+        pupil_io.estimate_gaze = self._estimate_with((120.0, 240.0), (1300.0, 700.0))
+        ui, backend = make_ui()
+        ui._manual = True
+        ui._manual_val_collecting = False
+        ui._phase_validation = True
+        ui._calibration_drawing_list = [0]
+
+        ui._draw_validation_point()
+
+        assert "draw_circle" in backend.names()
+        assert "draw_line" in backend.names()
+        assert len(ui._validation_left_sample_store[0]) == 1
+        assert len(ui._validation_right_sample_store[0]) == 1
 
 
 class TestP0Regressions:
@@ -982,34 +1382,25 @@ class TestP0Regressions:
             pupil_io._cali_param_loaded = False
             pupil_io.set_calibration_mode(orig_mode)
 
-    def test_manual_beep_plays_only_on_keypress_and_flushes_input_on_next_point(self, make_ui, pupil_io):
-        # In manual mode:
-        # 1) Target appearance while waiting must NOT play a beep.
-        # 2) Pressing 'continue' (Space/Enter/Click) plays the beep once.
-        # 3) Cancelling with BackSpace stops the beep and does NOT replay it while waiting.
-        # 4) Advancing to the next point clears pending input and arms _clear_frames_remaining.
+    def test_manual_beep_plays_on_target_onset_not_on_confirm(self, make_ui, pupil_io):
+        # In manual mode the target is cued as soon as it appears and sampling
+        # starts then too. The operator's keypress is only a confirmation and
+        # must not replay the beep.
         orig_cali = pupil_io.calibration
         orig_mode = pupil_io.config.cali_mode
-        call_count = [0]
-
-        def _fake_cali(pid):
-            if int(pupil_io.config.cali_mode) == 0:
-                return ET_ReturnCode.ET_SUCCESS.value
-            call_count[0] += 1
-            return ET_ReturnCode.ET_CALI_NEXT_POINT.value if call_count[0] >= 2 else ET_ReturnCode.ET_CALI_CONTINUE.value
-
-        pupil_io.calibration = _fake_cali
+        pupil_io.calibration = lambda pid: (
+            ET_ReturnCode.ET_SUCCESS.value
+            if int(pupil_io.config.cali_mode) == 0
+            else ET_ReturnCode.ET_CALI_CONTINUE.value
+        )
         try:
             ui, backend = make_ui(
                 actions=[
                     "continue",  # adjust -> cali prep
-                    "continue",  # cali prep -> target 0 waiting (NO beep!)
-                    None,        # still waiting on target 0 (NO beep!)
-                    "continue",  # start collecting target 0 -> BEEP #1 (call_count=1, CONTINUE)
-                    "previous",  # cancel collecting target 0 -> stop beep, back to waiting (NO beep!)
-                    None,        # still waiting on target 0 (NO beep!)
-                    "continue",  # start collecting target 0 again -> BEEP #2 (call_count=2 -> NEXT_POINT -> target 1!)
-                    None,        # waiting on target 1 (NO beep!)
+                    "continue",  # cali prep -> target 0 (beep)
+                    None,        # sampling continues
+                    "continue",  # early confirm: remembered, no extra beep
+                    None,
                     "quit",
                 ],
                 max_frames=30,
@@ -1020,9 +1411,7 @@ class TestP0Regressions:
             ui.draw(validate=False, manual=True)
 
             beep_plays = [s for s in played if s is ui._sound_beep]
-            assert len(beep_plays) == 2
-            # Multiple clear_events calls (initial, transitions, cancel, next target + 3-frame flush)
-            assert backend.names().count("clear_events") >= 6
+            assert len(beep_plays) == 1
         finally:
             pupil_io.calibration = orig_cali
             pupil_io.set_calibration_mode(orig_mode)
@@ -1123,4 +1512,3 @@ class TestP1Regressions:
             assert len(data["points"]) == 5
         finally:
             pupil_io.config.enable_validation_result_saving = orig_save
-

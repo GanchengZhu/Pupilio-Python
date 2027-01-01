@@ -218,6 +218,75 @@ class TestCalculatorSlidingWindow:
         assert result["min_error"] == float("inf")
         assert np.array_equal(result["min_error_es_point"], (0, 0))
 
+
+class TestCalculatorD3:
+    def test_d3_selects_window_by_deviation_and_dispersion(self, calculator):
+        # k=3 at the 60 Hz fallback (window_seconds=0.05). The first window is
+        # stable but slightly biased; later windows have a lower mean error but
+        # much larger dispersion. D3 must select the first window.
+        gt = [960, 540]
+        offsets = [100, 102, 98, 0, 200, 0]
+        samples = [[960 + offset, 540] for offset in offsets]
+        distances = [60.0] * len(samples)
+
+        result = calculator.calculate_error_by_d3(
+            gt, samples, distances, window_seconds=0.05
+        )
+
+        expected_mae = np.mean(
+            [calculator.error(gt, [960 + offset, 540], 60) for offset in (100, 102, 98)]
+        )
+        assert result["min_error"] == pytest.approx(expected_mae)
+        assert result["min_error_es_point"][0] == pytest.approx(1060.0)
+        assert result["min_error_es_point"][1] == pytest.approx(540.0)
+
+    def test_d3_window_size_uses_timestamps(self, calculator):
+        # 10 ms spacing with a 100 ms window gives k=10 samples.
+        gt = [960, 540]
+        stable = [100, 102, 98, 100, 102, 98, 100, 102, 98, 100]
+        unstable = [0, 400, 0, 400, 0, 400, 0, 400, 0, 400]
+        samples = [[960 + offset, 540] for offset in stable + unstable]
+        distances = [60.0] * len(samples)
+        timestamps = [index * 0.01 for index in range(len(samples))]
+
+        result = calculator.calculate_error_by_d3(
+            gt,
+            samples,
+            distances,
+            timestamps=timestamps,
+            window_seconds=0.1,
+        )
+
+        assert result["min_error"] < 3.0
+        assert result["min_error_es_point"][0] == pytest.approx(1060.0, abs=3.0)
+
+    def test_d3_reports_mean_absolute_error_not_only_mean_deviation(self, calculator):
+        gt = [960, 540]
+        offsets = [-100, 100, 100]
+        samples = [[960 + offset, 540] for offset in offsets]
+        distances = [60.0] * len(samples)
+
+        result = calculator.calculate_error_by_d3(
+            gt, samples, distances, window_seconds=0.05
+        )
+
+        expected_mae = np.mean(
+            [calculator.error(gt, sample, 60) for sample in samples]
+        )
+        mean_point = np.mean(samples, axis=0)
+        mean_deviation = calculator.error(gt, mean_point, 60)
+        assert result["min_error"] == pytest.approx(expected_mae)
+        assert result["min_error"] > mean_deviation
+
+    def test_d3_too_few_or_mismatched_samples_returns_infinite_error(self, calculator):
+        for samples, distances in [
+            ([[960, 540]], [60.0]),
+            ([[960, 540]] * 5, [60.0] * 3),
+        ]:
+            result = calculator.calculate_error_by_d3([960, 540], samples, distances)
+            assert result["min_error"] == float("inf")
+            assert np.array_equal(result["min_error_es_point"], (0, 0))
+
     def test_mismatched_distances_returns_infinite_error(self, calculator):
         result = calculator.calculate_error_by_sliding_window(
             [960, 540], [[960, 540]] * 10, [60.0] * 3
@@ -242,4 +311,3 @@ class TestCalculatorSlidingWindow:
 
         assert result["min_error"] == float("inf")
         assert np.array_equal(result["min_error_es_point"], (0, 0))
-

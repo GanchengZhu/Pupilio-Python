@@ -903,7 +903,10 @@ class Pupilio:
                 and go straight to calibration.
             manual (bool | None): Override ``config.manual_calibration`` for this call.
                 When ``None`` (default), falls back to ``config.manual_calibration``
-                without modifying ``config``. Mutually exclusive with ``hands_free=True``.
+                without modifying ``config``. In manual mode sampling starts when each
+                target appears; after looking at the target, the operator presses
+                Space/Enter or left-clicks to confirm and advance. Mutually exclusive
+                with ``hands_free=True``.
 
         Raises:
             TypeError: If ``manual`` is not ``None``, ``bool``, or ``0``/``1``.

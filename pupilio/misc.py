@@ -276,6 +276,119 @@ class Calculator:
             )
             return _failure
 
+    def calculate_error_by_d3(
+        self,
+        gt_point,
+        es_points,
+        distances,
+        timestamps=None,
+        window_seconds=0.1,
+    ):
+        """
+        Select the best sample segment using the D3 criterion of Huang et al. (2024).
+
+        D3 forms sliding windows of ``k`` consecutive samples with stride 1, where ``k``
+        corresponds to a 100 ms recording window. For each window the deviation of the
+        window mean from the target (DEV) and the spatial dispersion within the window
+        (STD) are computed in visual-angle degrees; the window minimising
+        ``DEV**2 * STD**2`` is selected. Reported accuracy is then the mean absolute
+        angular error (MAE) of the samples in that selected window.
+
+        Args:
+            gt_point (Sequence[float]): Target position ``(x, y)`` in pixels.
+            es_points (Sequence[Sequence[float]]): Recorded gaze positions in pixels.
+            distances (Sequence[float]): Viewing distances in centimetres, parallel to
+                ``es_points``.
+            timestamps (Sequence[float], optional): Sample timestamps in seconds. When
+                available they determine the number of samples in the 100 ms window. If
+                omitted, evenly spaced samples at 60 Hz are assumed.
+            window_seconds (float): Sliding-window duration in seconds. Defaults to 0.1 s.
+
+        Returns:
+            dict: Same keys as :meth:`calculate_error_by_sliding_window`: ``min_error``
+            is the selected window's MAE in degrees, ``min_error_es_point`` is the
+            window mean gaze position, and ``gt_point`` echoes the target.
+        """
+        _failure = {
+            "min_error": float("inf"),
+            "min_error_es_point": np.zeros(2, dtype=np.float64),
+            "gt_point": gt_point,
+        }
+        try:
+            n_samples = len(es_points)
+            if n_samples < 2 or len(distances) != n_samples:
+                return _failure
+            points = np.asarray(es_points, dtype=float)
+            if points.ndim != 2 or points.shape[1] != 2:
+                return _failure
+            distance_values = np.asarray(distances, dtype=float)
+
+            if timestamps is not None and len(timestamps) == n_samples:
+                time_values = np.asarray(timestamps, dtype=float)
+                diffs = np.diff(time_values)
+                positive_diffs = diffs[diffs > 0]
+                if positive_diffs.size:
+                    sample_interval = float(np.median(positive_diffs))
+                    window_size = max(2, int(round(window_seconds / sample_interval)))
+                else:
+                    window_size = max(2, int(round(window_seconds * 60.0)))
+            else:
+                window_size = max(2, int(round(window_seconds * 60.0)))
+            window_size = min(window_size, n_samples)
+
+            best_metric = float("inf")
+            best_error = float("inf")
+            best_point = np.zeros(2, dtype=np.float64)
+            for start in range(0, n_samples - window_size + 1):
+                window_points = points[start:start + window_size]
+                window_distances = distance_values[start:start + window_size]
+                if (
+                    not np.all(np.isfinite(window_points))
+                    or not np.all(np.isfinite(window_distances))
+                    or np.any(window_distances <= 0)
+                ):
+                    continue
+
+                mean_point = np.mean(window_points, axis=0)
+                mean_distance = float(np.mean(window_distances))
+                deviation = self.error(gt_point, mean_point, mean_distance)
+
+                points_cm = np.asarray([self.px_2_cm(p) for p in window_points], dtype=float)
+                center_cm = np.mean(points_cm, axis=0)
+                std_cm = math.sqrt(
+                    float(np.mean(np.sum((points_cm - center_cm) ** 2, axis=1)))
+                )
+                std_degrees = 2 * math.degrees(math.atan(std_cm / (2 * mean_distance)))
+                metric = (deviation ** 2) * (std_degrees ** 2)
+                if not math.isfinite(metric):
+                    continue
+
+                mae = float(
+                    np.mean(
+                        [
+                            self.error(gt_point, point, distance)
+                            for point, distance in zip(window_points, window_distances)
+                        ]
+                    )
+                )
+                if metric < best_metric or (metric == best_metric and mae < best_error):
+                    best_metric = metric
+                    best_error = mae
+                    best_point = mean_point
+
+            if not math.isfinite(best_metric):
+                return _failure
+            return {
+                "min_error": best_error,
+                "min_error_es_point": best_point,
+                "gt_point": gt_point,
+            }
+        except (IndexError, TypeError, ValueError) as e:
+            logger.warning(
+                f"calculate_error_by_d3 could not compute an error (bad input): {e}"
+            )
+            return _failure
+
 
 if __name__ == '__main__':
     config = {

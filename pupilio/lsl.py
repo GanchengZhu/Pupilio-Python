@@ -1,52 +1,18 @@
-#!/usr/bin/env python
 # _*_ coding: utf-8 _*_
-
 # Copyright (c) 2026, Hangzhou DeepGaze Science and Technology Co., Ltd
 # All Rights Reserved
-#
-# For use by Hangzhou DeepGaze Science and Technology Co., Ltd customers
-# only. Redistribution and use in source and binary forms, with or without
-# modification, are NOT permitted.
-#
-# Redistributions in binary form must reproduce the above copyright
-# notice, this list of conditions and the following disclaimer in
-# the documentation and/or other materials provided with the distribution.
-#
-# Neither name of Hangzhou DeepGaze Sci & Tech Ltd nor the name of
-# contributors may be used to endorse or promote products derived from
-# this software without specific prior written permission.
-#
-# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS ``AS
-# IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-# TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-# PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR
-# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-# PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-# LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-# NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-# SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-#
 #
 # DESCRIPTION:
 # LabStreamingLayer (LSL) integration for Pupilio Eye Tracker SDK.
 # Supports real-time streaming of continuous gaze data and discrete marker events.
 
-# Author: GC Zhu
-# Email: zhugc2016@gmail.com
-# Last updated: 2026/10/01 by Zhiguo Wang
-
 from __future__ import annotations
 
-from collections import deque
 import logging
 import threading
 import time
 from typing import Any, List, Optional, Tuple, TYPE_CHECKING
 import numpy as np
-
-from .misc import ET_ReturnCode
 
 if TYPE_CHECKING:
     from .core import Pupilio
@@ -61,15 +27,15 @@ logger = logging.getLogger(__name__)
 STANDARD_GAZE_CHANNELS: List[dict] = [
     {"label": "bino_gaze_x", "eye": "both", "type": "GazePosition", "unit": "pixels"},
     {"label": "bino_gaze_y", "eye": "both", "type": "GazePosition", "unit": "pixels"},
-    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "enum"},
+    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "binary"},
     {"label": "left_gaze_x", "eye": "left", "type": "GazePosition", "unit": "pixels"},
     {"label": "left_gaze_y", "eye": "left", "type": "GazePosition", "unit": "pixels"},
     {"label": "left_pupil_dia", "eye": "left", "type": "PupilDiameter", "unit": "mm"},
-    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "enum"},
+    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "binary"},
     {"label": "right_gaze_x", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_gaze_y", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_pupil_dia", "eye": "right", "type": "PupilDiameter", "unit": "mm"},
-    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "enum"},
+    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "binary"},
     {"label": "trigger", "eye": "none", "type": "TriggerCode", "unit": "integer"},
 ]
 
@@ -82,14 +48,14 @@ FULL_GAZE_CHANNELS: List[dict] = [
     {"label": "left_pupil_pos_x", "eye": "left", "type": "PupilPosition", "unit": "mm"},
     {"label": "left_pupil_pos_y", "eye": "left", "type": "PupilPosition", "unit": "mm"},
     {"label": "left_pupil_pos_z", "eye": "left", "type": "PupilPosition", "unit": "mm"},
-    {"label": "left_visual_angle_theta", "eye": "left", "type": "VisualAngle", "unit": "degrees"},
-    {"label": "left_visual_angle_phi", "eye": "left", "type": "VisualAngle", "unit": "degrees"},
+    {"label": "left_visual_angle_theta", "eye": "left", "type": "VisualAngle", "unit": "radians"},
+    {"label": "left_visual_angle_phi", "eye": "left", "type": "VisualAngle", "unit": "radians"},
     {"label": "left_visual_vector_x", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_visual_vector_y", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_visual_vector_z", "eye": "left", "type": "VisualVector", "unit": "vector"},
     {"label": "left_pix_per_degree_x", "eye": "left", "type": "Resolution", "unit": "pixels/deg"},
     {"label": "left_pix_per_degree_y", "eye": "left", "type": "Resolution", "unit": "pixels/deg"},
-    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "enum"},
+    {"label": "left_valid", "eye": "left", "type": "Confidence", "unit": "binary"},
     # Right eye (14)
     {"label": "right_gaze_x", "eye": "right", "type": "GazePosition", "unit": "pixels"},
     {"label": "right_gaze_y", "eye": "right", "type": "GazePosition", "unit": "pixels"},
@@ -97,18 +63,18 @@ FULL_GAZE_CHANNELS: List[dict] = [
     {"label": "right_pupil_pos_x", "eye": "right", "type": "PupilPosition", "unit": "mm"},
     {"label": "right_pupil_pos_y", "eye": "right", "type": "PupilPosition", "unit": "mm"},
     {"label": "right_pupil_pos_z", "eye": "right", "type": "PupilPosition", "unit": "mm"},
-    {"label": "right_visual_angle_theta", "eye": "right", "type": "VisualAngle", "unit": "degrees"},
-    {"label": "right_visual_angle_phi", "eye": "right", "type": "VisualAngle", "unit": "degrees"},
+    {"label": "right_visual_angle_theta", "eye": "right", "type": "VisualAngle", "unit": "radians"},
+    {"label": "right_visual_angle_phi", "eye": "right", "type": "VisualAngle", "unit": "radians"},
     {"label": "right_visual_vector_x", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_visual_vector_y", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_visual_vector_z", "eye": "right", "type": "VisualVector", "unit": "vector"},
     {"label": "right_pix_per_degree_x", "eye": "right", "type": "Resolution", "unit": "pixels/deg"},
     {"label": "right_pix_per_degree_y", "eye": "right", "type": "Resolution", "unit": "pixels/deg"},
-    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "enum"},
+    {"label": "right_valid", "eye": "right", "type": "Confidence", "unit": "binary"},
     # Binocular fused (10)
     {"label": "bino_gaze_x", "eye": "both", "type": "GazePosition", "unit": "pixels"},
     {"label": "bino_gaze_y", "eye": "both", "type": "GazePosition", "unit": "pixels"},
-    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "enum"},
+    {"label": "bino_valid", "eye": "both", "type": "Confidence", "unit": "binary"},
     {"label": "bino_reserved_3", "eye": "both", "type": "Reserved", "unit": "unknown"},
     {"label": "bino_reserved_4", "eye": "both", "type": "Reserved", "unit": "unknown"},
     {"label": "bino_reserved_5", "eye": "both", "type": "Reserved", "unit": "unknown"},
@@ -143,25 +109,11 @@ def check_pylsl_available():
 
 class ClockSync:
     """
-    Clock synchronizer between hardware camera exposure timestamps (default: nanoseconds)
+    Clock synchronizer between hardware camera exposure timestamps (in ms)
     and pylsl.local_clock() (in seconds).
     """
 
-    _UNIT_SCALES = {
-        "ns": 1e9,
-        "us": 1e6,
-        "ms": 1e3,
-        "s": 1.0,
-    }
-
-    def __init__(self, timestamp_unit: str = "ns"):
-        if timestamp_unit not in self._UNIT_SCALES:
-            raise ValueError(
-                f"Invalid timestamp_unit '{timestamp_unit}'. "
-                f"Expected one of {tuple(self._UNIT_SCALES)}."
-            )
-        self.timestamp_unit = timestamp_unit
-        self._scale: float = self._UNIT_SCALES[timestamp_unit]
+    def __init__(self):
         self._offset: Optional[float] = None
         self._last_lsl_time: float = 0.0
 
@@ -169,26 +121,22 @@ class ClockSync:
         self._offset = None
         self._last_lsl_time = 0.0
 
-    def get_lsl_time(self, hw_timestamp: int, current_local_clock: float) -> float:
+    def get_lsl_time(self, hw_timestamp_ms: int, current_local_clock: float) -> float:
         """
         Convert hardware timestamp to an aligned LSL timestamp.
 
         Args:
-            hw_timestamp (int): Hardware exposure timestamp (in ``timestamp_unit``,
-                default nanoseconds as returned by PupilioET / DeepGazeET).
+            hw_timestamp_ms (int): Hardware exposure timestamp in milliseconds.
             current_local_clock (float): Result of pylsl.local_clock().
 
         Returns:
             float: Synchronized LSL timestamp in seconds.
         """
-        if hw_timestamp <= 0:
-            # Fallback to local clock when hardware timestamp is not available,
-            # preserving monotonicity against previously emitted timestamps.
-            fallback_time = max(current_local_clock, self._last_lsl_time)
-            self._last_lsl_time = fallback_time
-            return fallback_time
+        if hw_timestamp_ms <= 0:
+            # Fallback to local clock when hardware timestamp is not available
+            return current_local_clock
 
-        hw_seconds = hw_timestamp / self._scale
+        hw_seconds = hw_timestamp_ms / 1000.0
         if self._offset is None:
             self._offset = current_local_clock - hw_seconds
 
@@ -237,12 +185,8 @@ class LSLWorkerThread(threading.Thread):
                 # Estimate gaze from Pupilio
                 status, pt_l, pt_r, pt_bino, timestamp, _ = pupil_io.estimate_gaze()
 
-                # Only push valid, deduplicated frames with positive hardware timestamps
-                if (
-                    status == ET_ReturnCode.ET_SUCCESS.value
-                    and timestamp > 0
-                    and timestamp != last_timestamp
-                ):
+                # Only push if this is a new frame or timestamp is valid
+                if timestamp != last_timestamp or timestamp <= 0:
                     last_timestamp = timestamp
 
                     now_clock = pylsl.local_clock()
@@ -289,11 +233,6 @@ class LSLManager:
     """
     High-level manager for LabStreamingLayer (LSL) integration in Pupilio SDK.
     Manages Gaze and Marker StreamInfo, StreamOutlets, and background streaming.
-
-    Lifecycle (``start`` / ``stop``) is thread-safe: concurrent calls are serialized by
-    an internal lock, and ``stop`` will not orphan a still-running worker. If the worker
-    does not exit within the join timeout, the reference is kept so a subsequent
-    ``start`` cannot accidentally spawn a second worker on top of the first.
     """
 
     def __init__(
@@ -332,11 +271,7 @@ class LSLManager:
         self.worker_thread: Optional[LSLWorkerThread] = None
 
         self._trigger_lock = threading.Lock()
-        self._trigger_queue: deque = deque()
-
-        # Serializes start()/stop() so concurrent callers can't both spawn
-        # (or both tear down) the worker thread.
-        self._lifecycle_lock = threading.Lock()
+        self._active_trigger: int = 0
 
         self._init_outlets()
 
@@ -398,50 +333,22 @@ class LSLManager:
         )
 
     def start(self):
-        """
-        Start the background streaming worker thread.
+        """Start the background streaming worker thread."""
+        if self.worker_thread is not None and self.worker_thread.is_alive():
+            logger.warning("LSL streaming is already running.")
+            return
 
-        Thread-safe and idempotent: if a worker is already alive this is a no-op.
-        """
-        with self._lifecycle_lock:
-            if self.worker_thread is not None and self.worker_thread.is_alive():
-                logger.info("LSL streaming is already running; start() is a no-op.")
-                return
-
-            self.clock_sync.reset()
-            with self._trigger_lock:
-                self._trigger_queue.clear()
-            self.worker_thread = LSLWorkerThread(self)
-            self.worker_thread.start()
-            logger.info("LSL streaming started successfully.")
+        self.clock_sync.reset()
+        self.worker_thread = LSLWorkerThread(self)
+        self.worker_thread.start()
+        logger.info("LSL streaming started successfully.")
 
     def stop(self):
-        """
-        Stop the background streaming worker thread.
-
-        Thread-safe and idempotent. If the worker does not exit within the join timeout,
-        the reference is preserved so a subsequent ``start()`` cannot spawn a second
-        worker on top of a still-running one.
-        """
-        with self._lifecycle_lock:
-            if self.worker_thread is None:
-                logger.info("LSL streaming is not running; stop() is a no-op.")
-                return
-
+        """Stop the background streaming worker thread."""
+        if self.worker_thread is not None:
             self.worker_thread.stop()
             self.worker_thread.join(timeout=2.0)
-
-            if self.worker_thread.is_alive():
-                logger.warning(
-                    "LSL worker did not exit within 2.0s (stuck in a native call or "
-                    "starved of CPU). Keeping the thread reference so start() will not "
-                    "spawn a second worker; retry stop() once the worker is responsive."
-                )
-                return
-
             self.worker_thread = None
-            with self._trigger_lock:
-                self._trigger_queue.clear()
             logger.info("LSL streaming stopped.")
 
     @property
@@ -453,13 +360,13 @@ class LSLManager:
         """
         Record a trigger integer code.
         The trigger code will be broadcast to the discrete Marker stream immediately
-        and queued into the continuous gaze stream's trigger channel in FIFO order.
+        and injected into the continuous gaze stream's trigger channel on the next sample.
 
         Args:
             trigger_code (int): Trigger integer code (1-65535).
         """
         with self._trigger_lock:
-            self._trigger_queue.append(trigger_code)
+            self._active_trigger = trigger_code
 
         # Also push immediately to the discrete marker stream
         if self.marker_outlet is not None:
@@ -479,16 +386,16 @@ class LSLManager:
 
     def consume_active_trigger(self) -> int:
         """
-        Retrieve and consume the next queued trigger code for the current sample frame.
-        Once read, removes it from the queue (pulse behavior, FIFO).
+        Retrieve and consume the active trigger code for the current sample frame.
+        Once read, resets to 0 (pulse behavior).
 
         Returns:
-            int: The next queued trigger code, or 0 if none.
+            int: The active trigger code, or 0 if none.
         """
         with self._trigger_lock:
-            if self._trigger_queue:
-                return self._trigger_queue.popleft()
-            return 0
+            val = self._active_trigger
+            self._active_trigger = 0
+            return val
 
     def __enter__(self):
         self.start()

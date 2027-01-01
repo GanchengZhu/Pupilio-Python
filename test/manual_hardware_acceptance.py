@@ -308,7 +308,7 @@ class AcceptanceRunner:
             f"即将用 [{bk.upper()}] 运行【5 点手动校准 + 5 点手动验证】（config.manual_calibration=False，调用传 manual=True 覆盖）。\n"
             f"请按以下步骤操作：\n"
             f"  1) 头位页确认正坐后按 Enter -> 提示页再按 Enter 进入第 1 个标定点；\n"
-            f"  2) 确认标定点出现后**不会自动采点**，按 Space 开始采点，中途按 BackSpace 取消（不重播 beep），按 R 可重来；\n"
+            f"  2) 标定点出现后会自动开始采点；注视目标后按 Space/Enter/Click 确认并切换到下一点（采样尚未完成时按键会等待采样完成后自动切换），按 BackSpace 撤回未生效的确认或回退，按 R 可重来；\n"
             f"  3) 采完 5 个标定点后进入【5 点手动验证】：\n"
             f"     - 确认验证点出现后也**不会自动计时采样**；\n"
             f"     - 按 Space 开始采集当前验证点（1.5 秒），中途按 BackSpace 可取消重测，等待时按 BackSpace 可退回上一个验证点；\n"
@@ -368,8 +368,8 @@ class AcceptanceRunner:
 
         ok, note = self._ask_confirm([
             "请核对手动校准与验证过程：",
-            "  - 等待按键时未自动采样？",
-            "  - BackSpace 取消采样未重播提示音，退回/按 R 重来均正常？",
+            "  - 校准目标出现后已自动采样，且确认前不会自动切换下一点？",
+            "  - 注视后按 Space/Enter/Click 能确认并切换，BackSpace 撤回/回退与按 R 重来均正常？",
             "  - 验证结果页 L/R 度数与文字显示正常？",
         ])
         rec.manual_notes = note

@@ -75,8 +75,8 @@ COLOR_GREEN = (0, 255, 0)
 COLOR_RED = (255, 0, 0)
 COLOR_YELLOW = (255, 255, 0)
 COLOR_BLACK = (0, 0, 0)
-COLOR_CRIMSON = (220, 20, 60)
-COLOR_CORAL = (240, 128, 128)
+COLOR_CRIMSON = (255, 90, 120)
+COLOR_CORAL = (255, 165, 165)
 
 # Grace period (seconds) during which non-quit actions are ignored after a
 # phase transition. Prevents a single Enter press (plus OS autorepeat) from
@@ -176,6 +176,7 @@ class CalibrationUI:
         self._phase_calibration = False
         self._phase_validation = False
         self._phase_calibration_failed = False
+        self._calibration_completed = False
         self._need_validation = False
         self._drawing_validation_result = False
         self._calibration_drawing_list = [0, 1, 2, 3, 4]
@@ -186,6 +187,8 @@ class CalibrationUI:
         self._validation_right_sample_store = [[] for _ in range(5)]
         self._validation_left_eye_distance_store = [[] for _ in range(5)]
         self._validation_right_eye_distance_store = [[] for _ in range(5)]
+        self._validation_left_timestamp_store = [[] for _ in range(5)]
+        self._validation_right_timestamp_store = [[] for _ in range(5)]
         self._n_validation = 0
         self._error_threshold = 2
         self._hands_free_adjust_head_wait_time = getattr(self, '_default_hands_free_wait_time', 11)
@@ -204,6 +207,11 @@ class CalibrationUI:
         self._skip_pos_adjust = False
         self._manual = False
         self._manual_collecting = False
+        # Manual calibration samples from target onset; the operator's keypress
+        # confirms that the target has been viewed and advances only afterwards.
+        self._manual_target_ready = False
+        self._manual_confirm_pending = False
+        self._manual_ready_result = None
         self._manual_val_collecting = False
         self._beep_played_for_target = False
         self._beep_played_for_val_target = False
@@ -549,6 +557,7 @@ class CalibrationUI:
         """
         Leave the calibration phase for validation, or exit when validation is not wanted.
         """
+        self._calibration_completed = True
         self._phase_calibration = False
         self._phase_calibration_failed = False
         if self._need_validation:
@@ -610,57 +619,119 @@ class CalibrationUI:
             anim_idx = 0
         _max, _min = (self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size)
         size = int(_min + (_max - _min) * anim_idx / 9)
+        if self._manual and self._manual_confirm_pending:
+            self._draw_manual_confirm_glow(cx, cy, size)
         self.ui.draw_image(self.config.cali_target_img, (cx - size // 2, cy - size // 2, size, size))
+
+    def _draw_manual_confirm_glow(self, cx, cy, target_size):
+        """Draw the layered green glow behind a target awaiting confirmation."""
+        # Scale every glow layer with the animated target so the halo hugs the
+        # target at both its smallest and largest size.
+        target_radius = max(1, int(target_size) // 2)
+        for offset, alpha in (
+            (36, 8),
+            (30, 14),
+            (24, 22),
+            (18, 32),
+            (12, 44),
+            (6, 54),
+            (0, 66),
+        ):
+            self.ui.draw_circle(cx, cy, target_radius + offset, (0, 255, 0, alpha), 0)
+
+    def _advance_after_calibration_target(self, status):
+        """
+        Move to the next target (or finish) after the native tracker completes a point.
+
+        ``status`` is the value returned by :meth:`~pupilio.core.Pupilio.calibration`
+        for the completed point (``ET_CALI_NEXT_POINT`` or ``ET_SUCCESS``). Automatic
+        mode calls this immediately; manual mode calls it once the operator confirms
+        the target after viewing it.
+        """
+        self._manual_collecting = False
+        self._manual_target_ready = False
+        self._manual_confirm_pending = False
+        self._manual_ready_result = None
+        if status == ET_ReturnCode.ET_SUCCESS.value:
+            self.stop_sound(self._sound_beep)
+            self._finish_calibration()
+            return
+        next_idx = self._select_next_calibration_point(len(self._pupil_io.calibration_points))
+        if next_idx is None:
+            self.stop_sound(self._sound_beep)
+            self._finish_calibration()
+            return
+        self._calibration_point_index = next_idx
+        self._calibration_timer = 0
+        self._beep_played_for_target = False
+        self.stop_sound(self._sound_beep)
+        # Always flush all keyboard/mouse events and arm grace window when presenting the next target
+        self._clear_pending_input()
+        self._clear_frames_remaining = 3
+        self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
+        if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
+            self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
 
     def _draw_calibration_point(self):
         """
         Show the current calibration target and feed samples to the tracker.
 
         Draws the target with a ping-pong size animation that draws the eye to it, and calls
-        :meth:`~pupilio.core.Pupilio.calibration` each frame (in manual mode, only after the
-        operator presses Space/Enter or left-clicks to trigger sampling for the active target).
-        Advances to the next target or ends the calibration phase according to the returned
-        status code, notifying ``config.calibration_listener`` whenever a new target appears.
+        :meth:`~pupilio.core.Pupilio.calibration` each frame while the target is visible.
+        In manual mode sampling therefore covers the period while the participant looks at
+        the target; the operator presses Space/Enter or left-clicks *after* viewing it to
+        confirm and advance. If that confirmation arrives before the native tracker has
+        enough samples, it is remembered and the target advances as soon as sampling
+        completes. Advances to the next target or ends the calibration phase according to
+        the returned status code, notifying ``config.calibration_listener`` whenever a new
+        target appears.
         """
         if self._calibration_timer == 0:
-            # In automatic mode, play beep immediately on target onset;
-            # in manual mode, stay silent until the operator presses Space/Enter/Click.
-            if not self._manual and int(self._cali_mode) > 0 and not self._beep_played_for_target:
+            # Cue the target on appearance in both modes: in manual mode the
+            # keypress is the confirmation after looking, not the sampling trigger.
+            if int(self._cali_mode) > 0 and not self._beep_played_for_target:
                 self.stop_sound(self._sound_beep)
                 self.play_sound(self._sound_beep)
                 self._beep_played_for_target = True
+            if self._manual and int(self._cali_mode) > 0:
+                # Start native sampling as soon as the target appears so the
+                # samples cover the time the participant spends looking at it.
+                self._manual_collecting = True
+                self._manual_target_ready = False
+                self._manual_confirm_pending = False
+                self._manual_ready_result = None
             self._calibration_timer = time.time()
         time_elapsed = time.time() - self._calibration_timer
         if self._manual and int(self._cali_mode) > 0 and not self._manual_collecting:
             self._render_calibration_target(time_elapsed)
             return
         _status = self._pupil_io.calibration(self._calibration_point_index)
-        if _status == ET_ReturnCode.ET_CALI_NEXT_POINT.value:
-            self._calibration_completed_points.add(self._calibration_point_index)
+        if _status in (ET_ReturnCode.ET_CALI_NEXT_POINT.value, ET_ReturnCode.ET_SUCCESS.value):
+            if _status == ET_ReturnCode.ET_CALI_NEXT_POINT.value:
+                self._calibration_completed_points.add(self._calibration_point_index)
             self._manual_collecting = False
-            next_idx = self._select_next_calibration_point(len(self._pupil_io.calibration_points))
-            if next_idx is None:
-                self.stop_sound(self._sound_beep)
-                self._finish_calibration()
+            if self._manual and int(self._cali_mode) > 0:
+                # Keep showing the target until the operator confirms it. A
+                # confirmation that arrived during sampling releases immediately.
+                self._manual_target_ready = True
+                self._manual_ready_result = _status
+                if self._manual_confirm_pending:
+                    self._manual_confirm_pending = False
+                    self._advance_after_calibration_target(_status)
+                    if self._phase_calibration:
+                        self._render_calibration_target(time_elapsed)
+                else:
+                    self._render_calibration_target(time_elapsed)
                 return
-            else:
-                self._calibration_point_index = next_idx
-                self._calibration_timer = 0
-                self._beep_played_for_target = False
-                self.stop_sound(self._sound_beep)
-                # Always flush all keyboard/mouse events and arm grace window when presenting the next target
-                self._clear_pending_input()
-                self._clear_frames_remaining = 3
-                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
-                if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
-                    self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
-        elif _status == ET_ReturnCode.ET_SUCCESS.value:
-            self._manual_collecting = False
-            self.stop_sound(self._sound_beep)
-            self._finish_calibration()
+            self._advance_after_calibration_target(_status)
+            if self._phase_calibration:
+                self._render_calibration_target(time_elapsed)
             return
         elif _status == ET_ReturnCode.ET_FAILED.value:
             self._manual_collecting = False
+            self._manual_target_ready = False
+            self._manual_confirm_pending = False
+            self._manual_ready_result = None
             logger.info('Calibration reported ET_FAILED; restarting from instructions if kappa verification is enabled.')
             self.stop_sound(self._sound_beep)
             self._phase_calibration = False
@@ -691,7 +762,9 @@ class CalibrationUI:
                 been positioned once, which also means the camera preview is not drawn.
             manual (bool | None): Override ``config.manual_calibration`` for this call.
                 When ``None`` (default), falls back to ``config.manual_calibration`` without
-                mutating ``config``. Mutually exclusive with ``hands_free=True``.
+                mutating ``config``. In manual mode sampling starts when each target
+                appears and the operator presses Space/Enter or left-clicks after looking
+                at it to confirm and advance. Mutually exclusive with ``hands_free=True``.
 
         Raises:
             TypeError: If ``manual`` is not ``None``, ``bool``, or ``0``/``1``.
@@ -738,9 +811,32 @@ class CalibrationUI:
                 # Enter press (or its OS autorepeat) cannot advance two screens
                 # back-to-back before the participant has seen the second one.
                 if action != 'quit' and time.time() < self._input_grace_until:
-                    action = None
+                    # Manual target confirmation is the exception: the operator
+                    # confirms a calibration or validation target deliberately
+                    # after it has appeared. Dropping that press makes the target
+                    # look stuck, so let it through. The prompt-dismiss press was
+                    # already consumed and its pending events flushed in the
+                    # previous frame.
+                    manual_confirm = (
+                        action == 'continue'
+                        and self._manual
+                        and int(self._cali_mode) > 0
+                        and (
+                            self._phase_calibration
+                            or (
+                                self._phase_validation
+                                and not self._drawing_validation_result
+                            )
+                        )
+                    )
+                    if not manual_confirm:
+                        action = None
                 if action == 'quit':
-                    if self._cali_mode > 0:
+                    # Before calibration finishes, Escape/q abandons the calibration
+                    # and falls back to no-calibration mode. Once calibration is
+                    # complete, Escape/q during validation must preserve it and just
+                    # return to the caller instead of discarding the calibration.
+                    if self._cali_mode > 0 and not self._calibration_completed:
                         self._fallback_to_no_cali_mode = True
                     self._exit = True
                     self.ui.after_draw()
@@ -767,11 +863,16 @@ class CalibrationUI:
                             self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
                         if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
                             self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
-                    elif self._phase_calibration and self._manual and int(self._cali_mode) > 0 and not self._manual_collecting:
-                        self._manual_collecting = True
-                        self.stop_sound(self._sound_beep)
-                        self.play_sound(self._sound_beep)
-                        self._beep_played_for_target = True
+                    elif self._phase_calibration and self._manual and int(self._cali_mode) > 0:
+                        if self._manual_target_ready:
+                            # Confirmation after viewing: advance now.
+                            self._manual_confirm_pending = False
+                            self._advance_after_calibration_target(self._manual_ready_result)
+                        elif self._manual_collecting:
+                            # Confirmation arrived while samples were still being
+                            # acquired. Remember it and advance once the native
+                            # tracker reports the point complete.
+                            self._manual_confirm_pending = True
                         self._clear_pending_input()
                     elif self._phase_calibration_failed:
                         self._clear_pending_input()
@@ -789,33 +890,20 @@ class CalibrationUI:
                         self._phase_validation
                         and not self._drawing_validation_result
                         and self._manual
-                        and not self._manual_val_collecting
                         and self._calibration_drawing_list
                     ):
-                        val_idx = self._calibration_drawing_list[-1]
-                        self._validation_left_sample_store[val_idx].clear()
-                        self._validation_left_eye_distance_store[val_idx].clear()
-                        self._validation_right_sample_store[val_idx].clear()
-                        self._validation_right_eye_distance_store[val_idx].clear()
-                        self._manual_val_collecting = True
-                        self._validation_timer = time.time()
-                        self.stop_sound(self._sound_beep)
-                        self.play_sound(self._sound_beep)
-                        self._beep_played_for_val_target = True
-                        self._clear_pending_input()
+                        # Manual validation samples from target onset; the
+                        # keypress confirms the viewed target and advances now.
+                        self._complete_validation_target()
                     elif self._phase_validation and self._drawing_validation_result:
                         self._phase_validation = False
                         self._clear_pending_input()
                 elif action == 'previous':
                     if self._phase_calibration and self._manual and int(self._cali_mode) > 0:
-                        if self._manual_collecting:
-                            self._manual_collecting = False
-                            self._calibration_timer = 0
-                            self._beep_played_for_target = False
-                            self.stop_sound(self._sound_beep)
+                        if self._manual_confirm_pending:
+                            # Withdraw an early confirmation; keep viewing the target.
+                            self._manual_confirm_pending = False
                             self._clear_pending_input()
-                            self._clear_frames_remaining = 3
-                            self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
                         elif self._calibration_point_index > 0:
                             self._calibration_point_index -= 1
                             self._calibration_timer = 0
@@ -827,32 +915,19 @@ class CalibrationUI:
                             if hasattr(self.config, 'calibration_listener') and self.config.calibration_listener:
                                 self.config.calibration_listener.on_calibration_target_onset(self._calibration_point_index)
                     elif self._phase_validation and not self._drawing_validation_result and self._manual and self._calibration_drawing_list:
-                        if self._manual_val_collecting:
-                            val_idx = self._calibration_drawing_list[-1]
-                            self._validation_left_sample_store[val_idx].clear()
-                            self._validation_left_eye_distance_store[val_idx].clear()
-                            self._validation_right_sample_store[val_idx].clear()
-                            self._validation_right_eye_distance_store[val_idx].clear()
-                            self._manual_val_collecting = False
-                            self._validation_timer = 0
-                            self._beep_played_for_val_target = False
-                            self.stop_sound(self._sound_beep)
-                            self._clear_pending_input()
-                            self._clear_frames_remaining = 3
-                            self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
-                        elif self._validation_history:
+                        current_idx = self._calibration_drawing_list[-1]
+                        self._clear_validation_target_samples(current_idx)
+                        if self._validation_history:
                             prev_idx = self._validation_history.pop()
-                            self._validation_left_sample_store[prev_idx].clear()
-                            self._validation_left_eye_distance_store[prev_idx].clear()
-                            self._validation_right_sample_store[prev_idx].clear()
-                            self._validation_right_eye_distance_store[prev_idx].clear()
+                            self._clear_validation_target_samples(prev_idx)
                             self._calibration_drawing_list.append(prev_idx)
-                            self._validation_timer = 0
-                            self._beep_played_for_val_target = False
-                            self.stop_sound(self._sound_beep)
-                            self._clear_pending_input()
-                            self._clear_frames_remaining = 3
-                            self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
+                        self._manual_val_collecting = False
+                        self._validation_timer = 0
+                        self._beep_played_for_val_target = False
+                        self.stop_sound(self._sound_beep)
+                        self._clear_pending_input()
+                        self._clear_frames_remaining = 3
+                        self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
                 elif action == 'toggle_preview':
                     if self._phase_adjust_position and (not self._skip_pos_adjust):
                         self.config.face_previewing = not getattr(self.config, 'face_previewing', True)
@@ -1002,6 +1077,64 @@ class CalibrationUI:
             self.ui.draw_text(content, self._font_name, 20, COLOR_BLACK, (_x, y - 10, 400, 20), align='left')
             y += 20 + 3
 
+    def _draw_validation_gaze_cursor(self, status, left_sample, right_sample):
+        """
+        Draw the live gaze (x, y) cursor(s) over the current validation target.
+
+        Only active eyes with a valid, finite, on-screen sample are drawn. Colours match
+        the validation result legend: crimson for the left eye, coral for the right eye.
+        """
+        if status != ET_ReturnCode.ET_SUCCESS.value:
+            return
+        active_eye = self._pupil_io.config.active_eye
+        eyes = []
+        if active_eye in [-1, 'left', 0, 'bino']:
+            eyes.append((left_sample, COLOR_CRIMSON))
+        if active_eye in [1, 'right', 0, 'bino']:
+            eyes.append((right_sample, COLOR_CORAL))
+        for sample, color in eyes:
+            try:
+                if int(sample[13]) != 1:
+                    continue
+                x = float(sample[0])
+                y = float(sample[1])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            if not (0 <= x < self._screen_width and 0 <= y < self._screen_height):
+                continue
+            x = int(round(x))
+            y = int(round(y))
+            self.ui.draw_circle(x, y, 32, color, 3)
+            self.ui.draw_line(x - 48, y, x + 48, y, color, 4)
+            self.ui.draw_line(x, y - 48, x, y + 48, color, 4)
+
+    def _clear_validation_target_samples(self, idx):
+        """Discard the stored gaze samples for one validation target."""
+        self._validation_left_sample_store[idx].clear()
+        self._validation_left_eye_distance_store[idx].clear()
+        self._validation_left_timestamp_store[idx].clear()
+        self._validation_right_sample_store[idx].clear()
+        self._validation_right_eye_distance_store[idx].clear()
+        self._validation_right_timestamp_store[idx].clear()
+
+    def _complete_validation_target(self):
+        """Finish the current validation target immediately and advance."""
+        done_idx = self._calibration_drawing_list.pop()
+        self._validation_history.append(done_idx)
+        self._manual_val_collecting = False
+        self._validation_timer = 0
+        self._beep_played_for_val_target = False
+        self.stop_sound(self._sound_beep)
+        # Always flush all keyboard/mouse events and arm grace window when presenting the next target
+        self._clear_pending_input()
+        self._clear_frames_remaining = 3
+        self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
+        if not self._calibration_drawing_list:
+            self._n_validation += 1
+            self._validation_results_cache = None
+
     def _draw_validation_point(self):
         """
         Show the current validation target, or the accuracy report once all are done.
@@ -1027,11 +1160,21 @@ class CalibrationUI:
                         left_res = None
                         right_res = None
                         if self._pupil_io.config.active_eye in [-1, 'left', 0, 'bino']:
-                            res = self._calculator.calculate_error_by_sliding_window(gt_pt, self._validation_left_sample_store[idx], self._validation_left_eye_distance_store[idx])
+                            res = self._calculator.calculate_error_by_d3(
+                                gt_pt,
+                                self._validation_left_sample_store[idx],
+                                self._validation_left_eye_distance_store[idx],
+                                timestamps=self._validation_left_timestamp_store[idx],
+                            )
                             if res and res['min_error'] < float('inf'):
                                 left_res = res
                         if self._pupil_io.config.active_eye in [1, 'right', 0, 'bino']:
-                            res = self._calculator.calculate_error_by_sliding_window(gt_pt, self._validation_right_sample_store[idx], self._validation_right_eye_distance_store[idx])
+                            res = self._calculator.calculate_error_by_d3(
+                                gt_pt,
+                                self._validation_right_sample_store[idx],
+                                self._validation_right_eye_distance_store[idx],
+                                timestamps=self._validation_right_timestamp_store[idx],
+                            )
                             if res and res['min_error'] < float('inf'):
                                 right_res = res
                         cached_results.append((gt_pt, left_res, right_res))
@@ -1054,11 +1197,14 @@ class CalibrationUI:
                 self._drawing_validation_result = True
         else:
             if self._validation_timer == 0:
-                # In automatic mode play beep on target onset; in manual mode beep plays only on keypress
-                if not self._manual and not self._beep_played_for_val_target:
+                # Cue the target on appearance in both modes. Manual validation
+                # samples from onset; the keypress only confirms the target.
+                if not self._beep_played_for_val_target:
                     self.stop_sound(self._sound_beep)
                     self.play_sound(self._sound_beep)
                     self._beep_played_for_val_target = True
+                if self._manual:
+                    self._manual_val_collecting = True
                 self._validation_timer = time.time()
             time_elapsed = time.time() - self._validation_timer
             idx = self._calibration_drawing_list[-1]
@@ -1071,35 +1217,29 @@ class CalibrationUI:
                 anim_idx = 0
             _max, _min = (self.config.cali_target_img_maximum_size, self.config.cali_target_img_minimum_size)
             size = int(_min + (_max - _min) * anim_idx / 9)
+            show_gaze_cursor = bool(getattr(self.config, 'show_validation_gaze_cursor', True))
 
-            if self._manual and not self._manual_val_collecting:
-                self.ui.draw_image(self.config.cali_target_img, (int(pt[0] - size // 2), int(pt[1] - size // 2), size, size))
-                return
-
-            if time_elapsed > 1.5:
-                done_idx = self._calibration_drawing_list.pop()
-                self._validation_history.append(done_idx)
-                self._manual_val_collecting = False
-                self._validation_timer = 0
-                self._beep_played_for_val_target = False
-                self.stop_sound(self._sound_beep)
-                # Always flush all keyboard/mouse events and arm grace window when presenting the next target
-                self._clear_pending_input()
-                self._clear_frames_remaining = 3
-                self._input_grace_until = time.time() + INPUT_GRACE_SECONDS
-                if not self._calibration_drawing_list:
-                    self._n_validation += 1
-                    self._validation_results_cache = None
+            if not self._manual and time_elapsed > 1.5:
+                self._complete_validation_target()
             else:
-                _status, _l_samp, _r_samp, _, _, _ = self._pupil_io.estimate_gaze()
+                _status, _l_samp, _r_samp, _, _timestamp, _ = self._pupil_io.estimate_gaze()
                 self.ui.draw_image(self.config.cali_target_img, (int(pt[0] - size // 2), int(pt[1] - size // 2), size, size))
+                if show_gaze_cursor:
+                    self._draw_validation_gaze_cursor(_status, _l_samp, _r_samp)
                 if _status == ET_ReturnCode.ET_SUCCESS.value:
+                    sample_time = float(_timestamp) / 1e9 if _timestamp else 0.0
                     if _l_samp[13] == 1 and math.isfinite(float(_l_samp[0])) and math.isfinite(float(_l_samp[1])) and math.isfinite(float(_l_samp[5])):
-                        self._validation_left_sample_store[idx].append([float(_l_samp[0]), float(_l_samp[1])])
-                        self._validation_left_eye_distance_store[idx].append(math.fabs(float(_l_samp[5])) / 10.0)
+                        left_timestamps = self._validation_left_timestamp_store[idx]
+                        if sample_time <= 0 or not left_timestamps or left_timestamps[-1] != sample_time:
+                            self._validation_left_sample_store[idx].append([float(_l_samp[0]), float(_l_samp[1])])
+                            self._validation_left_eye_distance_store[idx].append(math.fabs(float(_l_samp[5])) / 10.0)
+                            left_timestamps.append(sample_time)
                     if _r_samp[13] == 1 and math.isfinite(float(_r_samp[0])) and math.isfinite(float(_r_samp[1])) and math.isfinite(float(_r_samp[5])):
-                        self._validation_right_sample_store[idx].append([float(_r_samp[0]), float(_r_samp[1])])
-                        self._validation_right_eye_distance_store[idx].append(math.fabs(float(_r_samp[5])) / 10.0)
+                        right_timestamps = self._validation_right_timestamp_store[idx]
+                        if sample_time <= 0 or not right_timestamps or right_timestamps[-1] != sample_time:
+                            self._validation_right_sample_store[idx].append([float(_r_samp[0]), float(_r_samp[1])])
+                            self._validation_right_eye_distance_store[idx].append(math.fabs(float(_r_samp[5])) / 10.0)
+                            right_timestamps.append(sample_time)
 
     def _repeat_calibration_point(self):
         """
@@ -1120,18 +1260,25 @@ class CalibrationUI:
                 needs_repeat = True
             else:
                 if trk_l:
-                    res = self._calculator.calculate_error_by_sliding_window(self._validation_points[idx], l_sam, self._validation_left_eye_distance_store[idx])
+                    res = self._calculator.calculate_error_by_d3(
+                        self._validation_points[idx],
+                        l_sam,
+                        self._validation_left_eye_distance_store[idx],
+                        timestamps=self._validation_left_timestamp_store[idx],
+                    )
                     if res['min_error'] > self._error_threshold:
                         needs_repeat = True
                 if trk_r:
-                    res = self._calculator.calculate_error_by_sliding_window(self._validation_points[idx], r_sam, self._validation_right_eye_distance_store[idx])
+                    res = self._calculator.calculate_error_by_d3(
+                        self._validation_points[idx],
+                        r_sam,
+                        self._validation_right_eye_distance_store[idx],
+                        timestamps=self._validation_right_timestamp_store[idx],
+                    )
                     if res['min_error'] > self._error_threshold:
                         needs_repeat = True
             if needs_repeat:
-                self._validation_left_sample_store[idx].clear()
-                self._validation_left_eye_distance_store[idx].clear()
-                self._validation_right_sample_store[idx].clear()
-                self._validation_right_eye_distance_store[idx].clear()
+                self._clear_validation_target_samples(idx)
                 self._calibration_drawing_list.append(idx)
         if not self._calibration_drawing_list:
             self._n_validation = 2

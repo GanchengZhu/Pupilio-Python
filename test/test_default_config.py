@@ -24,6 +24,9 @@ class TestDefaults:
         assert config.simulation_mode is False
         assert config.manual_calibration is False
 
+    def test_validation_gaze_cursor_is_enabled_by_default(self, config):
+        assert config.show_validation_gaze_cursor == 1
+
     def test_sampling_rate_defaults_to_auto_select(self, config):
         # 0 means "let Pupilio.__init__ pick the highest supported rate"; the
         # literal None that used to signal this was unreachable through the
